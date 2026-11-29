@@ -88,9 +88,30 @@ fn serving(content_type: &'static str, body: Vec<u8>) -> String {
     format!("http://{FIXTURE_HOST}:{port}/")
 }
 
+/// Tools whose parsing children are real, but may allocate only 64 MiB. Reaching the
+/// production limit takes the table bomb seconds, so on a slow machine the time limit
+/// could come first. This one it reaches in a fraction of a second.
+fn web_with_less_parsing_memory(directory: &Path) -> WebTools {
+    // The fifth argument is the memory limit. The child is started only if the server
+    // asked for 1 GiB, so this also fails if that limit changes.
+    let script = fake_browser(
+        directory,
+        &format!(
+            "[ \"$5\" = 1073741824 ] || exit 1\nexec '{}' \"$1\" \"$2\" \"$3\" \"$4\" {} \"$6\"",
+            built_server().display(),
+            64 << 20
+        ),
+    );
+    WebTools {
+        worker: script.into(),
+        ..web("http://127.0.0.1:1")
+    }
+}
+
 #[tokio::test]
 async fn a_table_bomb_is_stopped_and_the_tools_keep_working() {
-    let tools = web("http://127.0.0.1:1");
+    let directory = tempfile::tempdir().unwrap();
+    let tools = web_with_less_parsing_memory(directory.path());
     let url = serving("text/html", table_bomb(2500));
     let error = tools.fetch(fetch(&url)).await.unwrap_err();
     assert!(error.contains("too much memory"), "{error}");

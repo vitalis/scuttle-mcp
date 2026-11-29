@@ -70,6 +70,21 @@ async fn each_way_a_parsing_child_fails_is_explained_to_the_caller() {
     }
 }
 
+/// The child only sleeps, so no memory limit can end it: only the server's time limit
+/// gives this answer.
+#[tokio::test]
+async fn html_conversion_is_stopped_after_five_seconds() {
+    let directory = tempfile::tempdir().unwrap();
+    let tools = tools_with_child(directory.path(), "exec /bin/sleep 30");
+    let url = fixture(200, "text/html", b"<p>x</p>".to_vec(), "");
+    let started = Instant::now();
+    let error = tools.fetch(fetch(&named(&url))).await.unwrap_err();
+    let waited = started.elapsed();
+    assert_eq!(error, "HTML page took too long to convert");
+    let expected = Duration::from_secs(5)..Duration::from_secs(10);
+    assert!(expected.contains(&waited), "{waited:?}");
+}
+
 #[tokio::test]
 async fn html_that_cannot_be_converted_is_an_error() {
     // Each level takes some of the output width, until none is left.
