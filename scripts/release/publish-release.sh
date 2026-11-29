@@ -3,14 +3,19 @@
 # never replaces a file, and does nothing unless the tag still points to the commit of
 # this run. It can be run again after any failure:
 #
-# - draft: its files must be exactly the bundle's; then it is published, compared with
-#   the bundle again, and verified.
+# - draft: the bundle's archives and installer must have this workflow's attestation for
+#   this tag and commit, and the draft's files must be exactly the bundle's; then it is
+#   published, compared with the bundle again, and verified.
 # - published: verified only. With `bundle`, its files must also be exactly the
-#   bundle's, so a release made from other builds fails.
+#   bundle's, so a release made from other builds fails, and they must have the same
+#   attestation.
 # - published, with `existing` (the release was already published when this run began,
 #   so the bundle is a new build): the published files are downloaded. They must be
 #   exactly the files of a release, match SHA256SUMS, belong to the release and have
 #   this workflow's attestation for this tag and commit.
+#
+# Exit status 3: the release's files could not be read from GitHub, so nothing is known
+# about whether they differ.
 #
 # usage: publish-release.sh vX.Y.Z BUNDLE-DIR bundle|existing
 # with GITHUB_REPOSITORY and GITHUB_SHA, which Actions sets.
@@ -51,7 +56,8 @@ trap 'rm -rf "$work"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# retry COMMAND...: GitHub may take a moment to attest a release it has just published.
+# retry COMMAND...: GitHub may take a moment to attest a release it has just published,
+# or to show an attestation that was just made. Five tries, then it fails.
 retry() {
   attempt=1
   until "$@"; do
@@ -61,8 +67,20 @@ retry() {
   done
 }
 
+# unread MESSAGE: the release's files could not be read. Ends the script.
+unread() {
+  echo "publish-release: $1" >&2
+  exit 3
+}
+
+# compare MESSAGE: the files of the release are the bundle's; it fails if they differ. If
+# they cannot be read, it ends the script with MESSAGE, so that no caller reports a
+# difference. Each step of the read is checked here: callers put this left of `||`,
+# where `set -e` is off. The output of jq is compared, as jq 1.6 succeeds with -e on no
+# input.
 compare() {
-  gh release view "$tag" --json assets >"$work/assets.json"
+  gh release view "$tag" --json assets >"$work/assets.json" || unread "$1"
+  [ "$(jq '.assets | type == "array"' "$work/assets.json")" = true ] || unread "$1"
   sh "$scripts/compare-assets.sh" "$bundle" "$work/assets.json"
 }
 
@@ -89,21 +107,36 @@ attested() {
     --source-ref "refs/tags/$tag" --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
 }
 
+# check_provenance DIR: the archives and the installer in DIR are attested. SHA256SUMS
+# itself has no attestation: its lines are the attested subjects.
+check_provenance() {
+  for name in $(release_archives "$version") scuttle-mcp-installer.sh; do
+    retry attested "$1/$name" ||
+      die "gh attestation verify failed for $name: see docs/releasing.md"
+  done
+}
+
 state=$(sh "$scripts/release-state.sh" "$tag")
 case $state/$mode in
   draft/bundle)
+    # Publication cannot be undone, so bad provenance has to stop it. This can wait for
+    # GitHub, so it comes before the last looks at the draft and the tag.
+    check_provenance "$bundle"
     # The draft could have changed while it waited for approval.
-    compare || die "the draft differs from this run's bundle: not published"
+    compare "cannot read the files of the draft: not published" ||
+      die "the draft differs from this run's bundle: not published"
     # Last, so that as little time as possible passes before publishing.
     check_tag
     gh release edit "$tag" --draft=false
     # A change between the comparison and publication can only be detected.
-    compare || die "the release changed while it was published: see docs/releasing.md"
+    compare "cannot read the files of the release just published, so they were not compared again: see docs/releasing.md" ||
+      die "the release changed while it was published: see docs/releasing.md"
     files=$bundle
     ;;
   published/bundle)
     check_tag
-    compare || die "the published release differs from this run's bundle. Never mix them: see docs/releasing.md"
+    compare "cannot read the files of the published release: see docs/releasing.md" ||
+      die "the published release differs from this run's bundle. Never mix them: see docs/releasing.md"
     files=$bundle
     ;;
   published/existing)
@@ -124,11 +157,6 @@ for file in "$files"/*; do
   count=$((count + 1))
 done
 [ "$count" -gt 0 ] || die "no files to verify"
-if [ "$mode" = existing ]; then
-  # SHA256SUMS itself has no attestation: its lines are the attested subjects.
-  for name in $(release_archives "$version") scuttle-mcp-installer.sh; do
-    retry attested "$files/$name" ||
-      die "gh attestation verify failed for $name: see docs/releasing.md"
-  done
-fi
+# A draft's bundle was checked before it was published.
+[ "$state" != published ] || check_provenance "$files"
 echo "publish-release: $tag is published and $count files verify"

@@ -193,12 +193,11 @@ if [ -n "$tag" ]; then
   elif ! git -C "$root" merge-base --is-ancestor "$commit" refs/remotes/origin/main; then
     fail tag-git "the commit of $tag is not an ancestor of origin/main"
   fi
-  # Only "release not found" means there is none. Any other error stops the release.
-  if draft=$(cd "$root" && gh release view "$tag" --json isDraft --jq .isDraft 2>&1); then
-    [ "$draft" = true ] || [ -n "$allow_published" ] ||
-      fail tag-git "release $tag is already published"
-  elif [ "$draft" != "release not found" ]; then
-    fail tag-git "cannot tell whether release $tag is published: $draft"
+  # Any error stops the release: release-state.sh says what it can tell.
+  if ! state=$(cd "$root" && sh "$scripts/release-state.sh" "$tag"); then
+    fail tag-git "cannot tell whether release $tag is published"
+  elif [ "$state" = published ] && [ -z "$allow_published" ]; then
+    fail tag-git "release $tag is already published"
   fi
 fi
 

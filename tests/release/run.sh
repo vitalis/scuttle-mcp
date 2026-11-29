@@ -120,12 +120,27 @@ expect_pass "an older section keeps its version" sh "$check" --root "$work/older
 mkdir "$work/bin"
 cat >"$work/bin/gh" <<'SHIM'
 #!/bin/sh
-[ "$1 $2" = "release view" ] || exit 64
-case "${SHIM_RELEASE:-none}" in
-  none) echo "release not found" >&2; exit 1 ;;
-  draft) echo true ;;
-  published) echo false ;;
-  error) echo "HTTP 401: Bad credentials" >&2; exit 1 ;;
+# listed DRAFT: the listing of releases, with one of this tag.
+listed() { printf '[[{"tag_name":"v1.2.3","draft":%s}]]\n' "$1"; }
+case "$*" in
+  'api --method GET --paginate --slurp repos/{owner}/{repo}/releases?per_page=100')
+    case "${SHIM_RELEASE:-none}" in
+      none) echo '[[]]' ;;
+      draft) listed true ;;
+      published | hidden) listed false ;;
+      error) echo "gh: Bad credentials (HTTP 401)" >&2; exit 1 ;;
+    esac
+    ;;
+  "release view "*)
+    case "${SHIM_RELEASE:-none}" in
+      # `hidden`: published, but gh reports only the "not found" of its other request.
+      none | hidden) echo "release not found" >&2; exit 1 ;;
+      draft) echo true ;;
+      published) echo false ;;
+      error) echo "HTTP 401: Bad credentials" >&2; exit 1 ;;
+    esac
+    ;;
+  *) exit 64 ;;
 esac
 SHIM
 chmod 755 "$work/bin/gh"
@@ -147,6 +162,8 @@ expect_pass "tag, draft release" with_release draft --tag v1.2.3
 expect_check tag-mismatch version-tag "tag v1.2.4 does not match package version 1.2.3" \
   with_release none --tag v1.2.4
 expect_check "published release" tag-git "already published" with_release published --tag v1.2.3
+expect_check "published release that gh release view hides" tag-git "already published" \
+  with_release hidden --tag v1.2.3
 expect_pass "published release, allowed" with_release published --tag v1.2.3 --allow-published
 expect_check "gh error, published allowed" tag-git "cannot tell whether" \
   with_release error --tag v1.2.3 --allow-published

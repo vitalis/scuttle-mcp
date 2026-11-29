@@ -324,7 +324,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write # Publishing the draft.
-      attestations: read # Verifying the provenance of an already published release.
+      attestations: read # Verifying provenance: before publishing, and when published.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

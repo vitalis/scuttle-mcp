@@ -53,11 +53,31 @@ mkdir "$work/bin"
 cat >"$work/bin/gh" <<'SHIM'
 #!/bin/sh
 # State in $GH_FAKE: api/ holds the answers of GET requests; release/ is the release,
-# with `state` (draft or published) and assets/.
+# with `state` (draft or published) and assets/. The listing of releases is made from
+# release/, unless the file `listing` gives its pages. Other files there make requests
+# fail as GitHub's can: see where each is read.
 echo "$*" >>"$GH_FAKE/log"
 release=$GH_FAKE/release
 case "$1 ${2:-}" in
   "api "*)
+    # The listing of releases, every page of it, as `gh api --paginate --slurp` gives it.
+    if [ "$*" = 'api --method GET --paginate --slurp repos/{owner}/{repo}/releases?per_page=100' ]; then
+      if [ -e "$GH_FAKE/list-fails" ]; then
+        # A later page fails: the pages before it are already printed.
+        printf '[[]]'
+        echo "gh: Server Error (HTTP 502)" >&2
+        exit 1
+      fi
+      if [ -e "$GH_FAKE/listing" ]; then
+        cat "$GH_FAKE/listing"
+      elif [ -f "$release/state" ]; then
+        printf '[[{"tag_name":"v1.2.3","draft":%s}]]\n' \
+          "$([ "$(cat "$release/state")" = draft ] && echo true || echo false)"
+      else
+        echo '[[]]'
+      fi
+      exit 0
+    fi
     # Anything but a plain GET is refused, and recorded.
     if [ $# -ne 4 ] || [ "$2 $3" != "--method GET" ]; then
       echo "fake gh: not a read-only request: $*" >&2
@@ -69,7 +89,16 @@ case "$1 ${2:-}" in
     cat "$file"
     ;;
   "release view")
-    [ ! -e "$GH_FAKE/view-fails" ] || { echo "HTTP 401: Bad credentials" >&2; exit 1; }
+    # gh asks for a published release and for a draft. If both requests fail and either
+    # says "not found", that is all it reports, whatever the other error was.
+    [ ! -e "$GH_FAKE/view-hides-error" ] || { echo "release not found" >&2; exit 1; }
+    case "$*" in
+      *"--json assets")
+        [ ! -e "$GH_FAKE/assets-fail" ] || { echo "HTTP 502: Server Error" >&2; exit 1; }
+        # gh succeeds, but what it prints is not the files.
+        [ ! -e "$GH_FAKE/assets-garbled" ] || { cat "$GH_FAKE/assets-garbled"; exit 0; }
+        ;;
+    esac
     [ -f "$release/state" ] || { echo "release not found" >&2; exit 1; }
     case "$*" in
       *isDraft*) if [ "$(cat "$release/state")" = draft ]; then echo true; else echo false; fi ;;
@@ -100,6 +129,8 @@ case "$1 ${2:-}" in
         echo published >"$release/state"
         # Someone changes a file between the last look at the draft and publication.
         [ ! -e "$GH_FAKE/changes-on-publish" ] || echo swapped >"$release/assets/SHA256SUMS"
+        # The release can no longer be read once it is published.
+        [ ! -e "$GH_FAKE/read-fails-after-publish" ] || : >"$GH_FAKE/assets-fail"
         ;;
     esac
     ;;
@@ -111,7 +142,23 @@ case "$1 ${2:-}" in
   "release verify") [ "$(cat "$release/state")" = published ] && [ ! -e "$GH_FAKE/verify-fails" ] ;;
   "release verify-asset") cmp -s "$4" "$release/assets/${4##*/}" ;;
   "attestation verify")
-    [ ! -e "$GH_FAKE/attestation-fails" ] || exit 1
+    [ -f "$3" ] || exit 1
+    # Someone changes a file of the draft while the attestations are checked.
+    [ ! -e "$GH_FAKE/changes-on-attest" ] || echo swapped >"$release/assets/SHA256SUMS"
+    # Not visible yet: this many more requests find nothing.
+    if [ -e "$GH_FAKE/attestation-late" ]; then
+      left=$(cat "$GH_FAKE/attestation-late")
+      if [ "$left" -gt 0 ]; then
+        echo $((left - 1)) >"$GH_FAKE/attestation-late"
+        echo "Error: no attestations found" >&2
+        exit 1
+      fi
+    fi
+    # Fails for the file it names, or for every file if it is empty.
+    if [ -e "$GH_FAKE/attestation-fails" ]; then
+      [ -s "$GH_FAKE/attestation-fails" ] || exit 1
+      ! grep -qxF "${3##*/}" "$GH_FAKE/attestation-fails" || exit 1
+    fi
     ;;
   *) exit 64 ;;
 esac
@@ -406,6 +453,70 @@ cp "$bundle/SHA256SUMS" "$bundle/stray.txt"
 unpublished "an extra file in the bundle and the draft" "unexpected file: stray.txt"
 rm "$assets/stray.txt" "$bundle/stray.txt"
 
+# Provenance is checked before publication, which cannot be undone.
+flags="--repo vitalis/scuttle-mcp --signer-workflow vitalis/scuttle-mcp/.github/workflows/release.yml --source-ref refs/tags/v1.2.3 --source-digest $sha --deny-self-hosted-runners"
+touch "$work/gh/attestation-fails"
+unpublished "no provenance for the bundle" "gh attestation verify failed"
+for file in "$archive" scuttle-mcp-installer.sh; do
+  echo "$file" >"$work/gh/attestation-fails"
+  unpublished "no provenance for $file" "gh attestation verify failed for $file"
+done
+rm "$work/gh/attestation-fails"
+# An attestation may take a moment to be visible, but the wait has an end.
+echo 5 >"$work/gh/attestation-late"
+unpublished "provenance not visible after five tries" "gh attestation verify failed for $archive"
+[ "$(grep -c '^attestation verify' "$work/gh/log")" = 5 ] || report "did not try exactly five times"
+rm "$work/gh/attestation-late"
+touch "$work/gh/changes-on-attest"
+unpublished "a draft changed while provenance was checked" "the draft differs"
+rm "$work/gh/changes-on-attest"
+cp "$work/sums" "$assets/SHA256SUMS"
+
+# A failed read is not a difference, at each place the release's files are read.
+# failed_read LABEL TEXT MODE: publishing exits 3, says TEXT and claims no difference.
+failed_read() {
+  no "$1" "$2" "$work/bin/publish" "$3"
+  [ "$status" -eq 3 ] || report "exit $status, expected 3"
+  if grep -qE 'changed while|differs|Never mix' "$work/output"; then
+    report "reported a difference after a failed read"
+  fi
+}
+touch "$work/gh/assets-fail"
+: >"$work/gh/log"
+failed_read "the draft cannot be read" "cannot read the files of the draft" bundle
+[ "$(cat "$work/gh/release/state")" = draft ] || report "published it"
+if grep -q '^release edit' "$work/gh/log"; then report "edited the release"; fi
+rm "$work/gh/assets-fail"
+for answer in '' 'oops' '{"message":"Server Error"}' '{"assets":null}'; do
+  printf '%s' "$answer" >"$work/gh/assets-garbled"
+  failed_read "the draft's files answered as '$answer'" "cannot read the files of the draft" bundle
+  [ "$(cat "$work/gh/release/state")" = draft ] || report "published it"
+done
+rm "$work/gh/assets-garbled"
+touch "$work/gh/read-fails-after-publish"
+failed_read "a failed read after publishing" "cannot read the files of the release just published" bundle
+[ "$(cat "$work/gh/release/state")" = published ] || report "did not publish it"
+rm "$work/gh/read-fails-after-publish"
+failed_read "a published release cannot be read" "cannot read the files of the published release" bundle
+rm "$work/gh/assets-fail"
+echo draft >"$work/gh/release/state"
+
+# The first release: provenance of both files is checked, then the draft is published.
+# An attestation that appears on the fifth try is in time.
+echo 4 >"$work/gh/attestation-late"
+: >"$work/gh/log"
+ok "a draft with late provenance is published" "3 files verify" "$work/bin/publish" bundle
+rm "$work/gh/attestation-late"
+edited=$(grep -n '^release edit' "$work/gh/log" | cut -d: -f1)
+for file in "$archive" scuttle-mcp-installer.sh; do
+  checked=$(grep -nxF "attestation verify $bundle/$file $flags" "$work/gh/log" |
+    tail -n 1 | cut -d: -f1)
+  if [ -z "$checked" ] || [ -z "$edited" ] || [ "$checked" -ge "$edited" ]; then
+    report "no provenance check of the bundle's $file before publishing"
+  fi
+done
+echo draft >"$work/gh/release/state"
+
 touch "$work/gh/changes-on-publish"
 no "a file changed while publishing" "changed while it was published" "$work/bin/publish" bundle
 rm "$work/gh/changes-on-publish"
@@ -423,6 +534,10 @@ tag_at $sha
 : >"$work/gh/log"
 ok "published, run again" "3 files verify" "$work/bin/publish" bundle
 if grep -qE '^release (create|edit|upload|delete)' "$work/gh/log"; then report "changed a published release"; fi
+# Published by a run, or by hand: a later attempt still asks for the provenance.
+touch "$work/gh/attestation-fails"
+no "published, run again without provenance" "gh attestation verify failed" "$work/bin/publish" bundle
+rm "$work/gh/attestation-fails"
 : >"$work/gh/log"
 no "a published release is not synced" "never changed" "$work/bin/draft"
 if grep -qE '^release (create|edit|upload|delete)' "$work/gh/log"; then report "changed a published release"; fi
@@ -432,7 +547,6 @@ no "rebuilt files are not mixed in" "Never mix them" "$work/bin/publish" bundle
 ok "already published before this run" "3 files verify" "$work/bin/publish" existing
 if grep -qE '^release (create|edit|upload|delete)' "$work/gh/log"; then report "changed a published release"; fi
 cmp -s "$assets/SHA256SUMS" "$work/sums" || report "replaced a published file"
-flags="--repo vitalis/scuttle-mcp --signer-workflow vitalis/scuttle-mcp/.github/workflows/release.yml --source-ref refs/tags/v1.2.3 --source-digest $sha --deny-self-hosted-runners"
 for file in "$archive" scuttle-mcp-installer.sh; do
   grep -qE "^attestation verify [^ ]*/$file $flags\$" "$work/gh/log" ||
     report "no attestation check of $file"
@@ -471,12 +585,68 @@ no "no notes" "no notes for 1.2.3" "$work/bin/draft"
 rm -rf "$work/gh"
 mkdir "$work/gh"
 printf '## 1.2.3\n\nThe notes.\n' >"$work/CHANGELOG.md"
+ask_state() { no "$1" "$2" sh "$scripts/release-state.sh" v1.2.3; }
+# no_writes: the log shows no change to any release.
+no_writes() {
+  if grep -qE '^release (create|edit|upload|delete)' "$work/gh/log"; then report "$1"; fi
+}
 ok "state: none" "none" sh "$scripts/release-state.sh" v1.2.3
-touch "$work/gh/view-fails"
-no "state: gh error" "cannot read the release" sh "$scripts/release-state.sh" v1.2.3
-no "draft on a gh error" "cannot read the release" "$work/bin/draft"
-if grep -qE '^release (create|edit|upload|delete)' "$work/gh/log"; then report "wrote after an error"; fi
-rm "$work/gh/view-fails"
+[ ! -e "$work/gh/writes" ] || report "made a request that is not a GET"
+echo '[[{"tag_name":"v1.2.30","draft":false}],[{"tag_name":"v1.2.2","draft":true}]]' \
+  >"$work/gh/listing"
+ok "state: only other tags" "none" sh "$scripts/release-state.sh" v1.2.3
+for kind in draft:true published:false; do
+  printf '[[{"tag_name":"v1.2.2","draft":false}],[{"tag_name":"v1.2.3","draft":%s}]]\n' \
+    "${kind#*:}" >"$work/gh/listing"
+  ok "state: ${kind%:*} on a later page" "${kind%:*}" sh "$scripts/release-state.sh" v1.2.3
+done
+# Anything but a whole listing is an error.
+while IFS='|' read -r label answer; do
+  printf '%s' "$answer" >"$work/gh/listing"
+  ask_state "state: $label" "cannot read the release"
+done <<'CASES'
+empty answer|
+not JSON|oops
+no pages|[]
+an error object|{"message":"Not Found"}
+a page that is an error object|[[],{"message":"Server Error"}]
+a release without a tag|[[{"draft":false}]]
+a release without a draft flag|[[{"tag_name":"v1.2.3"}]]
+a draft flag as text|[[{"tag_name":"v1.2.3","draft":"false"}]]
+two answers|[[]] [[]]
+cut short|[[]
+CASES
+: >"$work/gh/listing"
+no "state: empty answer, old jq" "cannot read the release" \
+  env "PATH=$old_jq:$work/bin:$PATH" sh "$scripts/release-state.sh" v1.2.3
+for two in true,true true,false; do
+  printf '[[{"tag_name":"v1.2.3","draft":%s}],[{"tag_name":"v1.2.3","draft":%s}]]\n' \
+    "${two%,*}" "${two#*,}" >"$work/gh/listing"
+  ask_state "state: two releases, drafts $two" "more than one release"
+  : >"$work/gh/log"
+  no "draft: two releases, drafts $two" "more than one release" "$work/bin/draft"
+  no_writes "wrote with two releases"
+done
+rm "$work/gh/listing"
+# gh says "release not found" although a request failed in another way.
+touch "$work/gh/view-hides-error" "$work/gh/list-fails"
+ask_state "state: a hidden gh error" "cannot read the release"
+: >"$work/gh/log"
+no "draft on a hidden gh error" "cannot read the release" "$work/bin/draft"
+no_writes "wrote after an error"
+rm "$work/gh/list-fails"
+# The same answer from `gh release view` hides a release that is there.
+mkdir -p "$work/gh/release/assets"
+echo published >"$work/gh/release/state"
+ok "state: published, whatever gh release view says" "published" \
+  sh "$scripts/release-state.sh" v1.2.3
+echo draft >"$work/gh/release/state"
+ok "state: draft, whatever gh release view says" "draft" sh "$scripts/release-state.sh" v1.2.3
+: >"$work/gh/log"
+run "$work/bin/draft"
+label="no second draft"
+if grep -q '^release create' "$work/gh/log"; then report "created a second draft"; fi
+rm "$work/gh/view-hides-error"
 
 # already-published.sh.
 ask=$scripts/already-published.sh
