@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1
+
+- The server now tells MCP clients that it is `scuttle-mcp`, with its own version. 0.1.0 reported the name and version of the MCP library it uses (`rmcp` 3.11.0).
+- The User-Agent of web requests now follows the server's version.
+- The installer no longer shows a progress table while it downloads. Errors and retry warnings still show.
+
 ## 0.1.0
 
 First release.

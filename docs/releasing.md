@@ -8,7 +8,7 @@ On a pull request, or a dispatch on a branch, it stops after `installer-e2e`. No
 
 **Never** move, delete or re-push a release tag. Never delete a published release (its tag name can never be used again) or replace its files. Fix a bad version with a new version.
 
-**GitHub's side of this has not run yet.** The draft, approval, attestation, immutability and verification steps are first exercised on the real v0.1.0. Local tests use a fake `gh`.
+**GitHub's side of this first ran for v0.1.0** ([run 46297274252](https://github.com/vitalis/scuttle-mcp/actions/runs/46297274252), 2026-11-29): the draft, approval, attestation, immutability and verification steps passed. The crates.io and MCP Registry jobs have not run. Local tests use a fake `gh`.
 
 ## Repository settings
 
@@ -34,7 +34,7 @@ check-settings: ok publishing-variables: unset, as the first release needs
 check-settings: ok, vitalis/scuttle-mcp is ready for a release tag
 ```
 
-The workflow also reads two repository variables. Leave both unset for v0.1.0:
+The workflow also reads two repository variables. Leave each unset until its channel is set up, below:
 
 | Variable | `true` turns on |
 |---|---|
@@ -136,7 +136,7 @@ Before it publishes, `publish-release` runs `gh attestation verify` on the run's
 
 ### 5. Verify as a user
 
-These have never been run, as they need a published release. Run them all for v0.1.0 and fix any wrong text on `main`:
+They need a published release. Run them all and fix any wrong text on `main`. For v0.1.0, on one Mac with a temporary home directory, these passed: the one-line install and a reinstall, `--version`, `--dir` through the pipe, `--uninstall`, the checks of the downloads and the attestations, and `xattr -l` (no quarantine attribute). The installed server answered over stdio and fetched a page, but reported the wrong name and version (fixed in 0.1.1). Not run yet: a clean user account, the Claude Code connection and a `render_js` fetch.
 
 - both install paths in the README, on a clean macOS user account: the install goes to `~/.local/bin` without `sudo`;
 - `claude mcp add --scope user scuttle -- "$HOME/.local/bin/scuttle-mcp"`, then `claude mcp list` shows it connected, and a `render_js` fetch works after the documented Chromium step;
@@ -145,7 +145,7 @@ These have never been run, as they need a published release. Run them all for v0
 - `xattr -l` on the installed server, for quarantine attributes;
 - the links to the release page, and to the documentation at the tag that the installer prints.
 
-## First crates.io publish (0.1.0)
+## First crates.io publish
 
 crates.io needs the first publish by hand. Building a package runs the build script of every dependency, so build it first, while there is no token to take. From a clean checkout of the published tag, with `CARGO_REGISTRY_TOKEN` unset and no stored `cargo login`:
 
@@ -173,7 +173,7 @@ After the crate is on crates.io (the registry checks its README for the `mcp-nam
 
 A dispatch on the tag runs all the tests again, with the tag's `Cargo.lock` and `deny.toml` but the current advisory database, runner images and downloads. If something that changed after the release makes them fail, no run on that tag reaches `publish-registry`: publish its `server.json` by hand with `mcp-publisher publish`, or release the next patch version. The hand publish has not been tried.
 
-For v0.1.1 and later, with both variables set, one tag push and the approval publish everything.
+Once both variables are set, one tag push and the approval publish everything.
 
 ## When something fails
 
@@ -199,7 +199,7 @@ A new run on a published tag leaves the release alone. It builds and tests, but 
 | `publish-release` reports "cannot read the files of" the release (exit status 3) | A draft if it says "of the draft", otherwise published | Nothing is known about a difference. Re-run: it reads and compares again |
 | `publish-release` says the published release differs from this run's bundle | Published, and this run built other files | Don't force it. Find out which run published it. If that explains it, start a new run on the tag for the remaining channels: it makes all the checks of a published release listed above. If one of them fails, treat it as "after publishing" |
 | `verify-crate` | Release live, no crate | Re-run. If the package at the tag does not build, the version stays on GitHub only: say so in the release notes, and fix it in the next version |
-| `publish-crate` | Release live, no crate | Re-run: it skips a version crates.io has. If crates.io rejects the crate for good, say in the release notes that the version is on GitHub only, and fix it in the next version. If trusted publishing fails for 0.1.1, publish it by hand once with a short-lived token |
+| `publish-crate` | Release live, no crate | Re-run: it skips a version crates.io has. If crates.io rejects the crate for good, say in the release notes that the version is on GitHub only, and fix it in the next version. If the first trusted publishing fails, publish that version by hand once with a short-lived token |
 | `publish-registry` | Crate live, no entry | Re-run, or dispatch on the tag. It skips an entry the registry has. The registry is in preview and its data may be reset: `server.json` at the tag allows publishing again |
 | Wrong install or verify text | Published | Fix the docs on `main`. The release stays |
 
