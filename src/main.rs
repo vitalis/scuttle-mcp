@@ -406,10 +406,14 @@ impl WebTools {
         worker::run(&self.worker, job, input, limits).await
     }
 
-    /// Converts a page that was read from `page_url`.
-    async fn html_text(&self, page_url: &str, html: Vec<u8>) -> Result<String, String> {
-        let input = worker::html_input(page_url, html);
-        match self.parse(Job::Html, input, HTML_LIMITS).await {
+    /// Converts a page that was read from `page_url`, or with `None`, one that the
+    /// browser printed.
+    async fn html_text(&self, page_url: Option<&str>, html: Vec<u8>) -> Result<String, String> {
+        let (job, input) = match page_url {
+            Some(url) => (Job::Html, worker::html_input(url, html)),
+            None => (Job::RenderedHtml, html),
+        };
+        match self.parse(job, input, HTML_LIMITS).await {
             Ok(text) => Ok(String::from_utf8_lossy(&text).into_owned()),
             Err(Failure::TimedOut) => Err("HTML page took too long to convert".into()),
             Err(Failure::OutOfMemory) => Err("HTML page needs too much memory to convert".into()),
@@ -452,7 +456,7 @@ impl WebTools {
         if render_js {
             let html = self.render_javascript(url.as_str(), reach).await?;
             // The URL after any redirects is not known for a rendered page.
-            let text = self.html_text(url.as_str(), html).await?;
+            let text = self.html_text(None, html).await?;
             return Ok(vec![ContentBlock::text(text_result(
                 url.as_str(),
                 None,
@@ -499,11 +503,8 @@ impl WebTools {
                 "pdf",
             ))]);
         }
-        if !(content_type.starts_with("text/")
-            || content_type.contains("json")
-            || content_type.contains("xml")
-            || content_type.contains("xhtml"))
-        {
+        let essence = essence(&media_type);
+        if !is_textual(essence) {
             // The server chooses this text and an agent reads it, so only a short
             // media type is repeated.
             let named = if is_media_type(&media_type) {
@@ -515,8 +516,8 @@ impl WebTools {
                 "Unsupported response content type{named} (HTTP {status})"
             ));
         }
-        let text = if content_type.contains("html") {
-            self.html_text(&final_url, bytes).await?
+        let text = if is_html(essence) {
+            self.html_text(Some(&final_url), bytes).await?
         } else {
             String::from_utf8_lossy(&bytes).into_owned()
         };
@@ -565,6 +566,78 @@ impl WebTools {
             ContentBlock::image(BASE64.encode(image), "image/png"),
         ])
     }
+}
+
+/// The type and subtype of a lowercase media type without parameters. Some servers
+/// repeat the value after a comma, or leave out the semicolon before a parameter, so it
+/// also ends at a comma or a space.
+fn essence(media_type: &str) -> (&str, &str) {
+    media_type
+        .split([',', ' ', '\t'])
+        .next()
+        .and_then(|first| first.split_once('/'))
+        .filter(|(kind, subtype)| !kind.is_empty() && !subtype.is_empty())
+        .unwrap_or_default()
+}
+
+fn is_html((kind, subtype): (&str, &str)) -> bool {
+    match kind {
+        "text" => matches!(
+            subtype,
+            "html"
+                | "xhtml"
+                | "xhtml+xml"
+                | "html-sandboxed"
+                | "x-server-parsed-html"
+                | "vnd.turbo-stream.html"
+        ),
+        "application" => matches!(
+            subtype,
+            "xhtml" | "xhtml+xml" | "x-xhtml+xml" | "vnd.wap.xhtml+xml"
+        ),
+        _ => false,
+    }
+}
+
+/// Whether a response of this media type is returned as text.
+fn is_textual(essence: (&str, &str)) -> bool {
+    let (kind, subtype) = essence;
+    // A structured syntax suffix (RFC 6839), as in `image/svg+xml`.
+    let has_textual_suffix = subtype.rsplit_once('+').is_some_and(|(name, suffix)| {
+        !name.is_empty() && matches!(suffix, "json" | "json-seq" | "xml")
+    });
+    // JSON and XML types without such a suffix.
+    let is_json_or_xml = kind == "application"
+        && matches!(
+            subtype,
+            "json"
+                | "x-json"
+                | "json5"
+                | "jsonp"
+                | "jsonrequest"
+                | "json-seq"
+                | "ndjson"
+                | "x-ndjson"
+                | "jsonl"
+                | "x-jsonl"
+                | "jsonlines"
+                | "x-jsonlines"
+                | "json-lines"
+                | "x-json-lines"
+                | "json-stream"
+                | "x-json-stream"
+                | "json+oembed"
+                | "json+protobuf"
+                | "json+fhir"
+                | "xml+fhir"
+                | "x-amz-json-1.0"
+                | "x-amz-json-1.1"
+                | "xml"
+                | "x-xml"
+                | "xml-dtd"
+                | "xml-external-parsed-entity"
+        );
+    kind == "text" || has_textual_suffix || is_json_or_xml || is_html(essence)
 }
 
 /// Whether `value` is a short `type/subtype`, with names as RFC 6838 restricts them.

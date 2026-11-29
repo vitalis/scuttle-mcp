@@ -561,9 +561,9 @@ async fn fetch_renders_javascript_in_browser() {
         assert_eq!(json["kind"], "rendered_html");
         let content = json["content"].as_str().unwrap();
         assert!(content.contains("browser test"));
-        // Links are resolved against the requested URL.
+        // The page's final URL is not known, so the link stays as written.
         assert!(
-            content.contains("[1]: https://example.com/login"),
+            content.lines().any(|line| line == "[1]: /login"),
             "{content}"
         );
         assert!(json["status"].is_null());
@@ -1499,7 +1499,7 @@ async fn every_parsing_job_waits_for_a_slot() {
         children: Arc::new(Semaphore::new(0)),
         ..web("http://127.0.0.1:1")
     };
-    for kind in [Job::Html, Job::PdfText, Job::PdfPage(1)] {
+    for kind in [Job::Html, Job::RenderedHtml, Job::PdfText, Job::PdfPage(1)] {
         let job = tools.parse(kind, pdf(), ROOMY);
         let waited = tokio::time::timeout(Duration::from_millis(500), job).await;
         assert!(waited.is_err(), "{kind:?} ran without a slot");

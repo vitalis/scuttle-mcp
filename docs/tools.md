@@ -60,15 +60,21 @@ An HTTP error status such as 404 is **not** a tool error here: the body is retur
 
 ### HTML as text
 
-HTML is wrapped at 100 columns. Link targets are listed as numbered footnotes at the end. The server does not wrap them, but a carriage return or a line separator (U+2028) in a link that is not normalized or resolved can still break its footnote.
+`web_fetch` converts a response to this form if its media type is `text/html`, `text/xhtml`, `text/xhtml+xml`, `text/html-sandboxed`, `text/x-server-parsed-html`, `text/vnd.turbo-stream.html`, `application/xhtml+xml`, `application/xhtml`, `application/x-xhtml+xml` or `application/vnd.wap.xhtml+xml`. Other textual responses are returned as written. Parameters do not count.
 
-On a page without tables, words, URLs and preformatted lines wider than 100 columns widen the whole page instead of being split, with no upper limit, so its paragraphs wrap at that width too. Outside preformatted text, double-width characters, such as Chinese and Japanese ones, do not count toward that width: long runs of them may be split, as may other text joined to them without a space. Inside preformatted text they count.
+A page without tables is not wrapped. A paragraph, heading or list item is not broken to fit a width, so a line can be very long, and words, URLs and preformatted lines, including rendered plain text, are not split.
 
-A page with any table, including one used only for layout, is not widened, so that its tables are laid out as before. On such a page, words, URLs and preformatted lines that do not fit are split, both inside and outside tables.
+A page with any table, including one used only for layout, is wrapped at 100 columns. On such a page, words, URLs and preformatted lines that do not fit are split, both inside and outside tables.
 
-Relative links are made absolute against the page's first `<base href>`, ignoring any inside `<noscript>`, or else against the final URL after redirects. For rendered pages, the final URL is not available, so the requested URL is used in its place: if the page redirected, these links can point to the wrong path or site. Absolute links, including `mailto:`, `javascript:` and `data:` links, are printed as written, with any line feed shown as a space. The exception is that `http` and `https` links containing spaces or control characters are normalized.
+Link targets are listed as numbered footnotes at the end. The server does not wrap them on either kind of page, but a carriage return or a line separator (U+2028) in a link that is not normalized or resolved can still break its footnote.
 
-A link stays as written if it cannot be resolved, or if it or its result is over 4096 bytes. All links stay as written if the page's URL or its base is over 4096 bytes. Each page has 2,000,000 bytes for resolving or normalizing links, counting the base and the link on each attempt; later links stay as written.
+For pages that are not rendered, relative links are made absolute against the page's first `<base href>`, ignoring any inside `<noscript>`, or else against the final URL after redirects.
+
+For rendered pages, the final URL is not available. Relative links are made absolute only if that first `<base href>` is itself absolute, such as `https://example.com/docs/`. A relative or protocol-relative base (`docs/`, `//example.com/`), an `http` or `https` base without `//`, and a base that cannot carry relative paths (such as `mailto:`, `data:` or `javascript:`) do not count. Without an absolute base, every link is printed as written.
+
+A link target that is printed as written has any line feed shown as a space, whether or not links are being resolved. Where links are being resolved, absolute links, including `mailto:`, `javascript:` and `data:` links, are printed that way. The exception is that `http` and `https` links containing spaces or control characters are normalized.
+
+A link stays as written if it cannot be resolved, or if it or its result is over 4096 bytes. All links stay as written if the base is over 4096 bytes. For pages that are not rendered, this also applies if the page's URL is over 4096 bytes. Each page has 2,000,000 bytes for resolving or normalizing links, counting the base and the link on each attempt; later links stay as written.
 
 ### Image output
 
@@ -76,7 +82,7 @@ PNG, JPEG, GIF and WebP are recognized from their first bytes. The result has a 
 
 ### Rendered pages
 
-With `render_js: true`, Chromium loads the page and the server converts the resulting HTML to text. The HTTP status and final redirected URL are not available, so relative links are resolved against the requested URL. Chromium gets a 10-second virtual time budget. Pages that need clicks or a sign-in will not work.
+With `render_js: true`, Chromium loads the page and the server converts the resulting HTML to text. The HTTP status and final redirected URL are not available, so relative links are made absolute only if the page has an absolute `<base href>`; otherwise they are left as written. See [HTML as text](#html-as-text). Chromium gets a 10-second virtual time budget. Pages that need clicks or a sign-in will not work.
 
 Every render goes through a filtering proxy. It serves at most 64 connections at once, drops a request header not completed within 10 seconds, and tries at most 8 addresses for a name. Some replies that a browser may accept, such as a status line with two spaces, `ICY` or HTTP/0.9, come back as a 502. The proxy handles one plain-HTTP request per connection and does not relay plain-HTTP connection upgrades. WebSockets go through a tunnel to a checked address. A browser rule is meant to stop WebRTC in a rendered page from resolving hostnames; this was tested with `localhost` only.
 
@@ -93,7 +99,7 @@ If the browser's request is blocked, for example because a hostname resolves to 
 | `Could not fetch the page` | Network failure, timeout or too many redirects |
 | `Could not read the response` | The response broke off |
 | `Response exceeds the size limit` | Over 20 MB |
-| `Unsupported response content type <type> (HTTP <code>)` / `Unsupported response content type (HTTP <code>)` | Not text, PDF or a supported image. The media type is named, in lower case and without parameters, only if it is a well-formed `type/subtype` of at most 100 characters |
+| `Unsupported response content type <type> (HTTP <code>)` / `Unsupported response content type (HTTP <code>)` | Not text, PDF or a supported image. Text means `text/*`, JSON (including JSON Lines) and XML types, including any type ending in `+json`, `+json-seq` or `+xml`, and XHTML. This is decided by the media type, not its parameters. The media type is named, in lower case and without parameters, only if it is a well-formed `type/subtype` of at most 100 characters |
 | `HTML page took too long to convert` / `… needs too much memory to convert` / `Could not read the HTML page` | HTML conversion failed |
 | `PDF text extraction took too long; …`, `… needs too much memory; …`, `Could not extract PDF text; …` | Try `pdf_page` |
 | `No headless browser found. …` | See [Chromium setup](configuration.md#headless-chromium) |

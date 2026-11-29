@@ -1,17 +1,13 @@
 //! Turns an HTML page into text. This runs in a parsing child, on untrusted input.
 
-use html2text::{
-    Element, Handle, RcDom, RenderTree, config,
-    render::{PlainDecorator, TextDecorator},
-};
+use html2text::{Element, Handle, RcDom, config};
 use html5ever::{driver::ParseOpts, tendril::TendrilSink};
 use reqwest::Url;
-use unicode_width::UnicodeWidthChar;
 
 use crate::MAX_LINK_BYTES;
 
-/// The usual width of the text.
-const WIDTH: usize = 100;
+/// The width of a page with a table.
+const TABLE_WIDTH: usize = 100;
 /// A width that nothing reaches, so that rendering at it wraps and splits nothing.
 const UNWRAPPED: usize = usize::MAX / 2;
 
@@ -22,24 +18,29 @@ const RESOLVE_BUDGET: usize = 2_000_000;
 
 /// Converts `html`, resolving its links as a browser showing it at `page_url` would.
 /// Links are left as written if that is not a URL.
-pub fn to_text(html: &[u8], page_url: &str) -> Result<String, html2text::Error> {
-    // Without the overflow, deeply nested blocks can fail the whole page.
+///
+/// `None` is for a rendered page, whose URL after any redirects is not known. Its links
+/// are resolved only if its base is absolute, and are otherwise left as written.
+pub fn to_text(html: &[u8], page_url: Option<&str>) -> Result<String, html2text::Error> {
+    // Without the overflow, deeply nested blocks can fail a whole page with a table.
     let config = config::plain().no_link_wrapping().allow_width_overflow();
     let dom = config.parse_html(html)?;
-    if let Ok(page) = Url::parse(page_url)
-        && let Some(base) = base_url(&dom.document, html, page)?
-    {
+    let base = match page_url.map(Url::parse) {
+        Some(Ok(page)) => fetched_base(find_base_href(&dom.document, html)?, page),
+        Some(Err(_)) => None,
+        None => find_base_href(&dom.document, html)?.and_then(|href| absolute_base(&href)),
+    };
+    if let Some(base) = base {
         resolve_links(&dom.document, &base);
     }
+    // `html2text` splits whatever does not fit and has no setting against that, so a
+    // page is not wrapped at all. One with a table has to be: its columns share the
+    // width, and its borders are drawn across all of it, which at `UNWRAPPED` would not
+    // fit in memory. Nothing else is drawn or padded to the width.
     let has_table = nodes(&dom.document).any(|node| html_name(&node) == Some("table"));
+    let width = if has_table { TABLE_WIDTH } else { UNWRAPPED };
     let tree = config.dom_to_render_tree(&dom)?;
     drop(dom);
-    // A wider page would lay its tables out differently and pad their rows further.
-    let width = if has_table {
-        WIDTH
-    } else {
-        unsplit_width(tree.clone())?.max(WIDTH)
-    };
     config.render_to_string(tree, width)
 }
 
@@ -73,10 +74,8 @@ fn attribute(node: &Handle, wanted: &str) -> Option<String> {
         .map(|attribute| attribute.value.to_string())
 }
 
-/// What relative links are resolved against: the first `<base href>`, or else the
-/// page's URL. `None` leaves them as written, because the browser's base is too long
-/// to repeat in every link.
-fn base_url(document: &Handle, html: &[u8], page: Url) -> Result<Option<Url>, html2text::Error> {
+/// The first `<base href>` that a browser would use.
+fn find_base_href(document: &Handle, html: &[u8]) -> Result<Option<String>, html2text::Error> {
     // The text is converted as parsed with scripts off, which reads the inside of
     // `noscript` as markup and can move a `base` out of it. A browser has scripts on,
     // so where that could matter, the base is looked for in a second parse.
@@ -84,7 +83,7 @@ fn base_url(document: &Handle, html: &[u8], page: Url) -> Result<Option<Url>, ht
         && html
             .windows(5)
             .any(|bytes| bytes.eq_ignore_ascii_case(b"<base"));
-    let href = if scripting_matters {
+    Ok(if scripting_matters {
         let mut input = html;
         let scripted = html5ever::parse_document(RcDom::default(), ParseOpts::default())
             .from_utf8()
@@ -92,20 +91,53 @@ fn base_url(document: &Handle, html: &[u8], page: Url) -> Result<Option<Url>, ht
         base_href(&scripted.document)
     } else {
         base_href(document)
-    };
+    })
+}
+
+/// What the relative links of a page read from `page` are resolved against: its
+/// `<base href>`, or else its URL. `None` leaves them as written, because the browser's
+/// base is too long to repeat in every link.
+fn fetched_base(href: Option<String>, page: Url) -> Option<Url> {
     let Some(href) = href else {
-        return Ok(Some(page));
+        return Some(page);
     };
     if href.len() > MAX_LINK_BYTES {
-        return Ok(None);
+        return None;
     }
-    Ok(match page.join(&href) {
+    match page.join(&href) {
         // As the HTML standard has it, these and unusable values leave the page's URL.
-        Ok(base) if !matches!(base.scheme(), "data" | "javascript") => {
-            (base.as_str().len() <= MAX_LINK_BYTES).then_some(base)
-        }
+        Ok(base) if !is_unusable_base(&base) => short_enough(base),
         _ => Some(page),
-    })
+    }
+}
+
+/// A `<base href>` that means the same whatever the page's URL is, and that relative
+/// paths can be built on, unlike a `mailto:` one.
+fn absolute_base(href: &str) -> Option<Url> {
+    if href.len() > MAX_LINK_BYTES {
+        return None;
+    }
+    let base = Url::parse(href)
+        .ok()
+        .filter(|base| !is_unusable_base(base) && !base.cannot_be_a_base())?;
+    // `https:docs/` is relative on an `https` page, although it parses by itself.
+    if matches!(base.scheme(), "http" | "https")
+        && !href
+            .split_once(':')
+            .is_some_and(|(_, rest)| rest.starts_with("//"))
+    {
+        return None;
+    }
+    short_enough(base)
+}
+
+/// Whether the HTML standard has browsers ignore this base.
+fn is_unusable_base(base: &Url) -> bool {
+    matches!(base.scheme(), "data" | "javascript")
+}
+
+fn short_enough(base: Url) -> Option<Url> {
+    (base.as_str().len() <= MAX_LINK_BYTES).then_some(base)
 }
 
 fn base_href(document: &Handle) -> Option<String> {
@@ -168,146 +200,4 @@ fn is_absolute(href: &str) -> bool {
     // `http:page` is relative to an `http` base. Spaces and line breaks would spoil
     // the printed link.
     rest.starts_with("//") && !href.contains(|c: char| c.is_whitespace() || c.is_control())
-}
-
-/// The width at which no word or preformatted line of a page without tables is
-/// split. `html2text` splits whatever is wider than the room it has and has no setting
-/// against that, so this measures what it prints when nothing is wrapped.
-fn unsplit_width(tree: RenderTree) -> Result<usize, html2text::Error> {
-    let lines = config::with_decorator(Measuring(PlainDecorator::new()))
-        .link_footnotes(true)
-        .allow_width_overflow()
-        .render_to_lines(tree, UNWRAPPED)?;
-    let widths = lines.iter().map(|line| {
-        let preformatted = line.tagged_strings().any(|part| part.tag.contains(&true));
-        let text: String = line.tagged_strings().map(|part| part.s.as_str()).collect();
-        if preformatted {
-            columns(&text)
-        } else {
-            wrapped_width(&text)
-        }
-    });
-    Ok(widths.max().unwrap_or(0))
-}
-
-fn columns(text: &str) -> usize {
-    text.chars().filter_map(UnicodeWidthChar::width).sum()
-}
-
-/// The room that a line outside preformatted text needs once it is wrapped: its
-/// longest word, after the prefixes of the blocks it is in.
-fn wrapped_width(line: &str) -> usize {
-    let mut text = line.trim_start_matches(' ');
-    // List, quote and heading markers.
-    while let Some((first, rest)) = text.split_once(' ')
-        && is_marker(first)
-    {
-        text = rest.trim_start_matches(' ');
-    }
-    let longest = text
-        // Chinese and Japanese text has no spaces and may be broken anywhere, so
-        // double-width characters do not count.
-        .split(|c: char| (c.is_whitespace() && c != '\u{a0}') || c.width() == Some(2))
-        .map(columns)
-        .max()
-        .unwrap_or(0);
-    columns(line) - columns(text) + longest
-}
-
-fn is_marker(word: &str) -> bool {
-    matches!(word, "*" | ">")
-        || (!word.is_empty() && word.bytes().all(|byte| byte == b'#'))
-        || word.strip_suffix('.').is_some_and(|number| {
-            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
-        })
-}
-
-/// Prints the same text as `PlainDecorator`, marking the preformatted parts, and
-/// without the list of footnotes: link targets are never wrapped.
-struct Measuring(PlainDecorator);
-
-/// Drops the annotation of `PlainDecorator`, which says nothing.
-fn unmarked((text, ()): (String, ())) -> (String, bool) {
-    (text, false)
-}
-
-impl TextDecorator for Measuring {
-    /// Whether the text is preformatted.
-    type Annotation = bool;
-
-    fn decorate_link_start(&mut self, url: &str) -> (String, bool) {
-        unmarked(self.0.decorate_link_start(url))
-    }
-
-    fn decorate_link_end(&mut self) -> String {
-        self.0.decorate_link_end()
-    }
-
-    fn decorate_em_start(&self) -> (String, bool) {
-        unmarked(self.0.decorate_em_start())
-    }
-
-    fn decorate_em_end(&self) -> String {
-        self.0.decorate_em_end()
-    }
-
-    fn decorate_strong_start(&self) -> (String, bool) {
-        unmarked(self.0.decorate_strong_start())
-    }
-
-    fn decorate_strong_end(&self) -> String {
-        self.0.decorate_strong_end()
-    }
-
-    fn decorate_strikeout_start(&self) -> (String, bool) {
-        unmarked(self.0.decorate_strikeout_start())
-    }
-
-    fn decorate_strikeout_end(&self) -> String {
-        self.0.decorate_strikeout_end()
-    }
-
-    fn decorate_code_start(&self) -> (String, bool) {
-        unmarked(self.0.decorate_code_start())
-    }
-
-    fn decorate_code_end(&self) -> String {
-        self.0.decorate_code_end()
-    }
-
-    fn decorate_preformat_first(&self) -> bool {
-        true
-    }
-
-    fn decorate_preformat_cont(&self) -> bool {
-        true
-    }
-
-    fn decorate_image(&mut self, src: &str, title: &str) -> (String, bool) {
-        unmarked(self.0.decorate_image(src, title))
-    }
-
-    fn header_prefix(&self, level: usize) -> String {
-        self.0.header_prefix(level)
-    }
-
-    fn quote_prefix(&self) -> String {
-        self.0.quote_prefix()
-    }
-
-    fn unordered_item_prefix(&self) -> String {
-        self.0.unordered_item_prefix()
-    }
-
-    fn ordered_item_prefix(&self, i: i64) -> String {
-        self.0.ordered_item_prefix(i)
-    }
-
-    fn make_subblock_decorator(&self) -> Self {
-        Measuring(self.0.make_subblock_decorator())
-    }
-
-    fn finalise(&mut self, _: Vec<String>) -> Vec<html2text::render::TaggedLine<bool>> {
-        Vec::new()
-    }
 }

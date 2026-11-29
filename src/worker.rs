@@ -139,7 +139,11 @@ fn read_page_url(input: &mut impl BufRead) -> Option<String> {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Job {
+    /// A fetched page, whose input `html_input` makes.
     Html,
+    /// A page that the browser printed. Its URL is not known, so its input is only the
+    /// page.
+    RenderedHtml,
     PdfText,
     PdfPage(u32),
 }
@@ -148,19 +152,24 @@ impl Job {
     fn arguments(self) -> Vec<String> {
         match self {
             Job::Html => vec!["html".into()],
+            Job::RenderedHtml => vec!["rendered-html".into()],
             Job::PdfText => vec!["pdf-text".into()],
             Job::PdfPage(page) => vec!["pdf-page".into(), page.to_string()],
         }
     }
 
-    /// `page_url` is where an HTML page came from, and empty for other jobs.
+    /// `page_url` is where a fetched HTML page came from, and empty for other jobs.
     fn run(self, page_url: &str, input: Vec<u8>) -> Result<Vec<u8>, String> {
         // One character over the limit lets the server report truncation.
         let limited = |text: String| text.chars().take(MAX_CHARS + 1).collect::<String>().into();
-        match self {
-            Job::Html => html::to_text(&input, page_url)
+        let converted = |page_url| {
+            html::to_text(&input, page_url)
                 .map(limited)
-                .map_err(|_| "Could not read the HTML page".into()),
+                .map_err(|_| "Could not read the HTML page".into())
+        };
+        match self {
+            Job::Html => converted(Some(page_url)),
+            Job::RenderedHtml => converted(None),
             Job::PdfText => pdf_extract::extract_text_from_mem(&input)
                 .map(limited)
                 .map_err(|_| "Could not extract PDF text".into()),
@@ -359,6 +368,7 @@ fn job_child(mut arguments: impl Iterator<Item = String>) -> Option<i32> {
     let memory: usize = arguments.next()?.parse().ok()?;
     let job = match arguments.next()?.as_str() {
         "html" => Job::Html,
+        "rendered-html" => Job::RenderedHtml,
         "pdf-text" => Job::PdfText,
         "pdf-page" => Job::PdfPage(arguments.next()?.parse().ok()?),
         _ => return None,
@@ -377,7 +387,7 @@ fn job_child(mut arguments: impl Iterator<Item = String>) -> Option<i32> {
     let mut stdin = std::io::stdin().lock();
     let page_url = match job {
         Job::Html => read_page_url(&mut stdin)?,
-        Job::PdfText | Job::PdfPage(_) => String::new(),
+        Job::RenderedHtml | Job::PdfText | Job::PdfPage(_) => String::new(),
     };
     let mut input = Vec::new();
     stdin.take(MAX_BYTES as u64).read_to_end(&mut input).ok()?;

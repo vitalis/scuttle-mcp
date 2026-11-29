@@ -3,10 +3,11 @@
 ## Unreleased
 
 - Link targets in HTML footnotes are no longer wrapped.
-- On pages without tables, words, URLs and preformatted lines, including rendered plain text, are no longer cut at 100 columns. A page with a longer one is now wider. Pages with tables are still wrapped at 100 columns, so long words and lines on them can still be split.
-- Relative links are now printed as absolute URLs, following `<base href>`. For rendered pages they are resolved against the requested URL, even if the page redirected.
+- HTML from pages without tables is no longer wrapped at 100 columns. Paragraphs, headings and list items are no longer broken to fit, and words, URLs and preformatted lines, including rendered plain text, are no longer split. Pages with tables are still wrapped at 100 columns, so long words and lines on them can still be split.
+- Relative links are now printed as absolute URLs, following `<base href>`. For rendered pages, where the URL after redirects is not known, this happens only if the page has an absolute `<base href>`; otherwise links are left as written.
 - Deeply nested pages that failed with `Could not read the HTML page` can now be converted.
 - `Unsupported response content type` now names the media type received, if it is short and well formed.
+- `web_fetch` now decides whether a response is text, and whether it is HTML, from its media type instead of looking for `json`, `xml`, `xhtml` or `html` anywhere in `Content-Type`. Word, PowerPoint and Excel files (`.docx`, `.pptx`, `.xlsx`) sent with their Office types are now refused instead of being returned as unreadable text. Other types that only mention those words, including in a parameter, are also refused unless they are `text/*`, and only HTML and XHTML types are converted from HTML.
 
 ## 0.1.1
 
