@@ -1,0 +1,245 @@
+# What tests/release/workflows.jq expects of release.yml, compared whole: every key of
+# each job below, and every step in order. They are the jobs that can write or sign, or
+# that decide whether something is published. A change to one of them in release.yml,
+# an action update included, needs the same change here, made on purpose and reviewed
+# as a change to the release.
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  MISE_AUTO_INSTALL: "false"
+jobs:
+  test:
+    name: test
+    permissions:
+      contents: read
+    uses: ./.github/workflows/test.yml
+    with:
+      release: true
+  draft:
+    name: draft release
+    needs: [plan, assemble, installer-e2e]
+    if: github.event_name != 'pull_request' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: needs.plan.outputs.published != 'true'
+        with:
+          persist-credentials: false
+      - name: Install jq
+        if: needs.plan.outputs.published != 'true'
+        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78
+        with:
+          version: 2026.11.14
+          sha256: 6fa596291e9758106f761fea4f8e7fac6c3e7ff4714d5c0b9a76e16068db14f6
+          install_args: aqua:jqlang/jq
+          cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: needs.plan.outputs.published != 'true'
+        with:
+          name: release-bundle
+          path: ${{ runner.temp }}/bundle
+      - name: Make the draft match the bundle
+        if: needs.plan.outputs.published != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh scripts/release/sync-draft.sh "$GITHUB_REF_NAME" "$RUNNER_TEMP/bundle" CHANGELOG.md
+  approve:
+    name: approve
+    needs: [draft]
+    if: github.event_name != 'pull_request' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    environment: release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install jq
+        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78
+        with:
+          version: 2026.11.14
+          sha256: 6fa596291e9758106f761fea4f8e7fac6c3e7ff4714d5c0b9a76e16068db14f6
+          install_args: aqua:jqlang/jq
+          cache: false
+      - name: Require the owner's approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh scripts/release/check-approval.sh release
+  attest:
+    name: attest
+    needs: [plan, approve]
+    if: github.event_name != 'pull_request' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: needs.plan.outputs.published != 'true'
+        with:
+          name: release-bundle
+          path: ${{ runner.temp }}/bundle
+      - name: Check the files against their checksums
+        if: needs.plan.outputs.published != 'true'
+        run: cd "$RUNNER_TEMP/bundle" && sha256sum --check --strict SHA256SUMS
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        if: needs.plan.outputs.published != 'true'
+        with:
+          subject-checksums: ${{ runner.temp }}/bundle/SHA256SUMS
+  publish-release:
+    name: publish release
+    needs: [plan, approve, attest]
+    if: github.event_name != 'pull_request' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install jq
+        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78
+        with:
+          version: 2026.11.14
+          sha256: 6fa596291e9758106f761fea4f8e7fac6c3e7ff4714d5c0b9a76e16068db14f6
+          install_args: aqua:jqlang/jq
+          cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: release-bundle
+          path: ${{ runner.temp }}/bundle
+      - name: Publish and verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ needs.plan.outputs.published == 'true' && 'existing' || 'bundle' }}
+        run: sh scripts/release/publish-release.sh "$GITHUB_REF_NAME" "$RUNNER_TEMP/bundle" "$MODE"
+  verify-crate:
+    name: verify crate
+    needs: [plan, approve, publish-release]
+    if: >-
+      github.event_name != 'pull_request' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') && vars.CRATES_TRUSTED_PUBLISHING == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78
+        with:
+          version: 2026.11.14
+          install_args: rust
+          cache: false
+      - name: Build the package as crates.io would receive it
+        run: cargo package --locked
+  publish-crate:
+    name: publish crate
+    needs: [plan, approve, publish-release, verify-crate]
+    if: >-
+      github.event_name != 'pull_request' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') && vars.CRATES_TRUSTED_PUBLISHING == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    environment: release
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install Rust and jq
+        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78
+        with:
+          version: 2026.11.14
+          sha256: 6fa596291e9758106f761fea4f8e7fac6c3e7ff4714d5c0b9a76e16068db14f6
+          install_args: rust aqua:jqlang/jq
+          cache: false
+      - name: Ask whether crates.io has this version
+        id: crates
+        run: |
+          answer=$(sh scripts/release/already-published.sh crate scuttle-mcp "$VERSION")
+          echo "published=$answer" >>"$GITHUB_OUTPUT"
+          if [ "$answer" = yes ]; then
+            echo "::notice::crates.io already has $VERSION; nothing to publish"
+          fi
+      - name: Get a short-lived crates.io token
+        id: auth
+        if: steps.crates.outputs.published == 'no'
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9
+      - name: Publish the crate
+        if: steps.crates.outputs.published == 'no'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked --no-verify
+  publish-registry:
+    name: publish to the MCP Registry
+    needs: [plan, approve, publish-release, verify-crate, publish-crate]
+    if: >-
+      !cancelled() && github.event_name != 'pull_request' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') && needs.plan.result == 'success' && needs.approve.result == 'success' && needs.publish-release.result == 'success' && (needs.verify-crate.result == 'success' || needs.verify-crate.result == 'skipped') && (needs.publish-crate.result == 'success' || needs.publish-crate.result == 'skipped') && vars.MCP_REGISTRY_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      MCP_PUBLISHER_VERSION: v1.8.21
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install jq
+        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78
+        with:
+          version: 2026.11.14
+          sha256: 6fa596291e9758106f761fea4f8e7fac6c3e7ff4714d5c0b9a76e16068db14f6
+          install_args: aqua:jqlang/jq
+          cache: false
+      - name: Ask whether the registry has this version
+        id: registry
+        run: |
+          name=$(jq -er .name server.json)
+          answer=$(sh scripts/release/already-published.sh registry "$name" "$VERSION")
+          echo "published=$answer" >>"$GITHUB_OUTPUT"
+          if [ "$answer" = yes ]; then
+            echo "::notice::The MCP Registry already has $name $VERSION; nothing to publish"
+          fi
+      - name: Install cosign
+        if: steps.registry.outputs.published == 'no'
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+      - name: Download and verify mcp-publisher
+        if: steps.registry.outputs.published == 'no'
+        run: |
+          cd "$RUNNER_TEMP"
+          archive=mcp-publisher_linux_amd64.tar.gz
+          base=https://github.com/modelcontextprotocol/registry/releases/download/$MCP_PUBLISHER_VERSION
+          for file in "$archive" "$archive.sigstore.json"; do
+            curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$file" "$base/$file"
+          done
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/$MCP_PUBLISHER_VERSION" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "$archive"
+          mkdir mcp-publisher-bin
+          tar -xzf "$archive" -C mcp-publisher-bin mcp-publisher
+      - name: Publish server.json
+        if: steps.registry.outputs.published == 'no'
+        run: |
+          "$RUNNER_TEMP/mcp-publisher-bin/mcp-publisher" login github-oidc
+          "$RUNNER_TEMP/mcp-publisher-bin/mcp-publisher" publish

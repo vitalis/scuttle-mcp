@@ -1,0 +1,7 @@
+#!/bin/sh
+# Answers `sysctl -n sysctl.proc_translated` from SHIM_PROC_TRANSLATED, if set.
+if [ "$*" = "-n sysctl.proc_translated" ] && [ -n "${SHIM_PROC_TRANSLATED:-}" ]; then
+  echo "$SHIM_PROC_TRANSLATED"
+  exit
+fi
+exec /usr/sbin/sysctl "$@"

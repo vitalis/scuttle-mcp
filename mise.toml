@@ -1,0 +1,115 @@
+# Tools and tasks for development and CI. `mise install`, then `mise run setup`.
+# `mise tasks` lists the tasks.
+#
+# Not managed here: Podman, which is only needed for optional search and has its own
+# virtual machine, and the system tools the tests use (/bin/sh, curl, ps, kill, perl).
+
+[tools]
+rust = { version = "1.100.1", profile = "minimal", components = "rustfmt,clippy,llvm-tools" }
+# Python runs Playwright. uv installs Python tools.
+python = "3.14.10"
+uv = "0.13.10"
+# Playwright installs the headless Chromium that rendering is tested with. This version
+# fixes the browser revision: change CHROMIUM_REVISION in the CI workflow with it.
+"pypi:playwright" = "1.65.2"
+# Check the CI workflow and its shell scripts.
+actionlint = "1.7.12"
+shellcheck = "0.11.0"
+# Checks dependencies for advisories, licences and sources (`deny.toml`).
+cargo-deny = "0.22.2"
+# Measures test coverage (`mise run test:coverage`).
+"aqua:taiki-e/cargo-llvm-cov" = "0.9.2"
+# A test runner.
+cargo-nextest = "0.9.152"
+# Runs the Git hooks in `.pre-commit-config.yaml`.
+prek = "0.5.12"
+# The release scripts read JSON with jq.
+"aqua:jqlang/jq" = "1.8.2"
+# The workflow tests read the YAML as JSON.
+"aqua:mikefarah/yq" = "4.54.3"
+# Validates `server.json` against the MCP Registry's schema.
+"pipx:check-jsonschema" = "0.40.0"
+
+[tasks.hooks]
+description = "Run the commit hooks on every file"
+run = "prek run --all-files"
+
+[tasks.setup]
+description = "Install the headless Chromium used for JavaScript rendering"
+run = "playwright install chromium-headless-shell"
+
+[tasks.build]
+description = "Build the release server"
+run = "cargo build --release --locked"
+
+[tasks.lint]
+description = "Check formatting and run Clippy"
+run = [
+  "cargo fmt --check",
+  "cargo clippy --all-targets --locked -- -D warnings",
+]
+
+[tasks."lint:ci"]
+description = "Check the CI workflow"
+run = "actionlint"
+
+[tasks."lint:deps"]
+description = "Check dependencies for advisories, licences and sources"
+run = "cargo deny --locked check"
+
+[tasks.test]
+description = "Run the tests that need no browser"
+run = "cargo nextest run --locked"
+
+[tasks."test:browser"]
+description = "Run the tests that need headless Chromium"
+run = "cargo nextest run --locked --run-ignored only"
+
+[tasks."test:coverage"]
+description = "Measure test coverage, including browser tests"
+run = "cargo llvm-cov nextest --locked --run-ignored all --ignore-filename-regex '(^|/)(tests/|tests\\.rs$)'"
+
+[tasks."test:release"]
+description = "Run the real-server tests against the release build"
+run = "cargo nextest run --release --locked --test guarded_server --test limits --run-ignored all"
+
+[tasks.check]
+description = "Run every check, one after another"
+run = [
+  { task = "lint" },
+  { task = "lint:ci" },
+  { task = "lint:deps" },
+  { task = "test" },
+  { task = "test:browser" },
+  { task = "test:release" },
+]
+
+[tasks."test:release-tooling"]
+description = "Test the release scripts and the installer, and validate server.json"
+run = [
+  "shellcheck -x scripts/release/*.sh tests/release/*.sh tests/installer/*.sh tests/installer/shims/*",
+  "for file in scripts/release/*.sh scripts/install.sh.in tests/release/*.sh tests/installer/*.sh tests/installer/shims/*; do sh -n \"$file\" || exit 1; done",
+  "sh tests/release/run.sh",
+  "sh tests/release/github.sh",
+  "sh tests/release/workflows.sh",
+  "sh tests/release/docs.sh",
+  "sh tests/installer/run.sh",
+  # The only step that uses the network: it downloads the schema.
+  "check-jsonschema --no-cache --schemafile \"$(jq -r '.[\"$schema\"]' server.json)\" server.json",
+]
+
+[tasks."release:check"]
+description = "Check that this commit is ready to release (needs a clean tree)"
+run = [
+  "sh scripts/release/check-version.sh",
+  """
+  files=$(cargo package --list --locked) || exit 1
+  if printf '%s\\n' "$files" | grep -E '^(\\.claude/|\\.github/|scripts/|tests/installer/|tests/release/|server\\.json$)'; then
+    echo 'release:check: these files must not be in the crate' >&2
+    exit 1
+  fi
+  """,
+  # A target directory of its own: Cargo would otherwise take the packaged copy's build
+  # for the working tree's, and not rebuild after later edits.
+  "cargo publish --dry-run --locked --target-dir target/publish-check",
+]

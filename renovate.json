@@ -1,0 +1,23 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended", ":enablePreCommit"],
+  "schedule": ["before 6am on monday"],
+  "prConcurrentLimit": 3,
+  "packageRules": [
+    {
+      "description": "One pull request for routine updates, to save CI minutes",
+      "matchUpdateTypes": ["minor", "patch", "pin", "digest"],
+      "groupName": "routine updates"
+    },
+    {
+      "matchPackageNames": ["rust"],
+      "matchManagers": ["mise"],
+      "prBodyNotes": ["Also update `rust-version` in Cargo.toml and the version in README.md."]
+    },
+    {
+      "matchPackageNames": ["pypi:playwright", "playwright"],
+      "matchManagers": ["mise"],
+      "prBodyNotes": ["Also update CHROMIUM_REVISION in .github/workflows/test.yml."]
+    }
+  ]
+}

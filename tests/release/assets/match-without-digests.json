@@ -1,0 +1,20 @@
+{
+  "assets": [
+    {
+      "name": "SHA256SUMS",
+      "size": 5,
+      "state": "uploaded",
+      "digest": null
+    },
+    {
+      "name": "scuttle-mcp-installer.sh",
+      "size": 10,
+      "state": "uploaded"
+    },
+    {
+      "name": "scuttle-mcp-v1.2.3-aarch64-apple-darwin.tar.gz",
+      "size": 8,
+      "state": "uploaded"
+    }
+  ]
+}

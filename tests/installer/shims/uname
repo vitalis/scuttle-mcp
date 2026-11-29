@@ -1,0 +1,7 @@
+#!/bin/sh
+# Answers `uname -s` and `uname -m` from SHIM_UNAME_S and SHIM_UNAME_M, if set.
+case $* in
+  -s) [ -z "${SHIM_UNAME_S:-}" ] || { echo "$SHIM_UNAME_S" && exit; } ;;
+  -m) [ -z "${SHIM_UNAME_M:-}" ] || { echo "$SHIM_UNAME_M" && exit; } ;;
+esac
+exec /usr/bin/uname "$@"

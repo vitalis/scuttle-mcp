@@ -1,0 +1,31 @@
+#!/bin/sh
+# Stands in for curl, and never uses the network: a release download URL is answered
+# with the file of that name in SHIM_ASSET_DIR. An unknown name fails like a 404 with
+# `-f`. Arguments are appended to SHIM_LOG, if set.
+[ -z "${SHIM_LOG:-}" ] || printf '%s\n' "$*" >>"$SHIM_LOG"
+output='' url=''
+while [ $# -gt 0 ]; do
+  case $1 in
+    -o)
+      output=$2
+      shift
+      ;;
+    --proto | --retry) shift ;;
+    -*) ;;
+    *) url=$1 ;;
+  esac
+  shift
+done
+case $url in
+  https://github.com/*/releases/download/v*/*) ;;
+  *)
+    echo "curl shim: unexpected URL: $url" >&2
+    exit 64
+    ;;
+esac
+file=${SHIM_ASSET_DIR:?curl shim: SHIM_ASSET_DIR is not set}/${url##*/}
+if [ ! -f "$file" ]; then
+  echo "curl: (22) The requested URL returned error: 404" >&2
+  exit 22
+fi
+cat <"$file" >"${output:?curl shim: no -o}"

@@ -1,0 +1,253 @@
+#!/bin/sh
+# Installs scuttle-mcp @VERSION@ from its GitHub release. This version and the SHA-256
+# of each archive are written in. It never uses sudo or edits shell profiles.
+#
+# usage: scuttle-mcp-installer.sh [--dir DIR] [--uninstall] [--help]
+#
+# The braces around everything make a partly downloaded copy a syntax error: a shell
+# reads the whole group before it runs any of it.
+{
+set -eu
+
+VERSION='@VERSION@'
+REPO='@REPO@'
+# Every scuttle-mcp server holds this text.
+MARKER='scuttle-mcp:installed-server:v1'
+
+# sha256_for TARGET: the hash of that target's archive, if this release has one.
+sha256_for() {
+  case $1 in
+    # @TABLE@
+    *) return 1 ;;
+  esac
+}
+
+die() {
+  printf 'scuttle-mcp installer: %s\n' "$1" >&2
+  exit 1
+}
+
+usage() {
+  cat <<USAGE
+Installs scuttle-mcp $VERSION.
+
+usage: scuttle-mcp-installer.sh [--dir DIR] [--uninstall] [--help]
+
+  --dir DIR    Install into DIR. The default is \$SCUTTLE_MCP_INSTALL_DIR, or else
+               \$HOME/.local/bin.
+  --uninstall  Remove scuttle-mcp from that directory.
+  --help       Print this text.
+
+Through a pipe, pass options like this: ... | sh -s -- --dir DIR
+USAGE
+}
+
+require() {
+  command -v "$1" >/dev/null 2>&1 || die "$1 is required"
+}
+
+# Sets `target` to this machine's release target.
+detect_target() {
+  os=$(uname -s) || die "cannot detect the operating system"
+  arch=$(uname -m) || die "cannot detect the architecture"
+  target=
+  case $os/$arch in
+    Darwin/arm64) target=aarch64-apple-darwin ;;
+    Darwin/x86_64)
+      # A shell under Rosetta reports x86_64 on Apple silicon.
+      if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" = 1 ]; then
+        target=aarch64-apple-darwin
+      else
+        target=x86_64-apple-darwin
+      fi
+      ;;
+  esac
+  if [ -z "$target" ] || ! expected=$(sha256_for "$target"); then
+    die "not yet released for $os/$arch. To build from source, see \
+https://github.com/$REPO/blob/v$VERSION/docs/install.md#building-from-source"
+  fi
+}
+
+# file_sha256 FILE: prints the hex digest.
+file_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sum=$(sha256sum <"$1") || return 1
+  else
+    sum=$(shasum -a 256 <"$1") || return 1
+  fi
+  printf '%s\n' "${sum%% *}"
+}
+
+# quote TEXT: TEXT as one single-quoted shell word, whatever it holds.
+quote() {
+  rest=$1 quoted=
+  while :; do
+    case $rest in
+      *\'*) ;;
+      *) break ;;
+    esac
+    # Close the quotes, add an escaped quote, and open them again.
+    quoted=$quoted${rest%%\'*}"'\\''"
+    rest=${rest#*\'}
+  done
+  printf "'%s'" "$quoted$rest"
+}
+
+cleanup() {
+  [ -z "$tmp" ] || rm -rf "$tmp" || true
+  [ -z "$staged" ] || rm -f "$staged" || true
+  # A directory made by a failed install is removed again.
+  [ -z "$made_dir" ] || rmdir "$made_dir" 2>/dev/null || true
+}
+
+install_server() {
+  require curl
+  require tar
+  require mktemp
+  require uname
+  command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 ||
+    die "sha256sum or shasum is required"
+  detect_target
+
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/scuttle-mcp-install.XXXXXX") ||
+    die "cannot make a temporary directory"
+
+  top=scuttle-mcp-v$VERSION-$target
+  archive=$tmp/$top.tar.gz
+  url=https://github.com/$REPO/releases/download/v$VERSION/$top.tar.gz
+  echo "Downloading $url"
+  curl --proto '=https' --tlsv1.2 -fL --retry 3 -o "$archive" "$url" ||
+    die "download failed: $url"
+
+  actual=$(file_sha256 "$archive") || die "cannot hash the download"
+  [ "$actual" = "$expected" ] ||
+    die "SHA-256 mismatch for $top.tar.gz: expected $expected, got $actual"
+
+  tar -tzf "$archive" >"$tmp/entries" || die "cannot read the archive"
+  while IFS= read -r entry; do
+    case $entry in
+      /* | .. | ../* | */.. | */../*) die "unsafe entry in the archive: $entry" ;;
+      "$top" | "$top"/*) ;;
+      *) die "unsafe entry in the archive: $entry" ;;
+    esac
+  done <"$tmp/entries"
+  mkdir "$tmp/contents"
+  tar -xzf "$archive" -C "$tmp/contents" || die "cannot extract the archive"
+  binary=$tmp/contents/$top/scuttle-mcp
+  if [ -L "$tmp/contents/$top" ] || [ -L "$binary" ] || [ ! -f "$binary" ]; then
+    die "scuttle-mcp in the archive is not a regular file"
+  fi
+
+  if [ ! -e "$dir" ]; then
+    mkdir -p "$dir" || die "cannot create $dir"
+    made_dir=$dir
+  fi
+  [ -d "$dir" ] && [ -w "$dir" ] || die "cannot write to $dir"
+  destination=$dir/scuttle-mcp
+  # `mv` would put the file inside a directory of this name, and report success.
+  [ ! -d "$destination" ] || die "$destination is a directory"
+
+  # Checked beside its destination, then renamed over it in one step.
+  # mktemp makes a new file, so nothing planted in the directory is written through.
+  staged=$(mktemp "$dir/.scuttle-mcp.tmp.XXXXXX") || die "cannot create a file in $dir"
+  cp "$binary" "$staged" || die "cannot copy the server into $dir"
+  chmod 755 "$staged"
+  printed=$("$staged" --version </dev/null) || die "the downloaded server does not run"
+  [ "$printed" = "scuttle-mcp $VERSION" ] ||
+    die "the downloaded server printed \"$printed\", expected \"scuttle-mcp $VERSION\""
+  mv -f "$staged" "$destination" || die "cannot replace $destination"
+  staged='' made_dir=''
+
+  echo "Installed scuttle-mcp $VERSION to $destination"
+  case ":${PATH:-}:" in
+    *":$dir:"*) ;;
+    *) echo "Note: $dir is not on your PATH." ;;
+  esac
+  cat <<NEXT
+
+To add it to Claude Code:
+
+  claude mcp add --scope user scuttle -- $(quote "$destination")
+
+Only render_js needs headless Chromium. With Node.js, this installs it:
+
+  npx playwright install chromium-headless-shell
+
+See https://github.com/$REPO/blob/v$VERSION/docs/configuration.md#headless-chromium
+NEXT
+}
+
+# is_native_program FILE: FILE starts as a program of a released platform does. That is,
+# for now, a thin 64-bit Mach-O executable for arm64. Of its first 16 bytes, these are
+# the magic number, the CPU type and, after four bytes of CPU subtype, the file type.
+is_native_program() {
+  header=$(od -An -tx1 -N16 "$1") || return 1
+  # shellcheck disable=SC2086 # Split into one word for each byte.
+  set -- $header
+  case "$*" in
+    "cf fa ed fe 0c 00 00 01 "??" "??" "??" "??" 02 00 00 00") return 0 ;;
+  esac
+  return 1
+}
+
+uninstall_server() {
+  require grep
+  require od
+  destination=$dir/scuttle-mcp
+  [ -e "$destination" ] || [ -L "$destination" ] || die "$destination is not there"
+  # The file is only read, never run: whatever it is, it is not known to be ours yet.
+  # The marker alone is not enough: a script or a note can quote it.
+  if [ -L "$destination" ] || [ ! -f "$destination" ] ||
+    ! is_native_program "$destination" ||
+    ! LC_ALL=C grep -qF -- "$MARKER" "$destination"; then
+    die "not removing $destination: it is not a scuttle-mcp program for macOS on Apple \
+silicon (an arm64 executable that holds scuttle-mcp's marker). If it should go, delete \
+it yourself"
+  fi
+  rm -f "$destination" || die "cannot remove $destination"
+  echo "Removed $destination"
+  echo "If you added it to Claude Code, also run: claude mcp remove scuttle"
+}
+
+main() {
+  tmp='' staged='' made_dir=''
+  action=install_server
+  dir=${SCUTTLE_MCP_INSTALL_DIR:-}
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --dir)
+        [ $# -ge 2 ] && [ -n "$2" ] || die "--dir needs a directory"
+        dir=$2
+        shift
+        ;;
+      --uninstall) action=uninstall_server ;;
+      --help)
+        usage
+        return 0
+        ;;
+      *) die "unknown option: $1" ;;
+    esac
+    shift
+  done
+
+  require id
+  uid=$(id -u) || die "cannot tell which user this is"
+  [ "$uid" != 0 ] || die "do not run this as root: it installs for one user and never needs sudo"
+
+  if [ -z "$dir" ]; then
+    [ -n "${HOME:-}" ] || die "HOME is not set: use --dir"
+    dir=$HOME/.local/bin
+  fi
+  case $dir in
+    /*) ;;
+    *) dir=$(pwd)/$dir ;;
+  esac
+
+  "$action"
+}
+
+main "$@"
+}

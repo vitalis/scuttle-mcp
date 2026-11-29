@@ -1,0 +1,3 @@
+[default]
+# A test sends the Latin-1 bytes for "café" on purpose.
+extend-ignore-re = ['caf\\xe9']

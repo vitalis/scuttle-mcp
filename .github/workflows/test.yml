@@ -1,0 +1,188 @@
+name: test
+
+# Branch pushes are covered by their pull request, so only `main` runs on push.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  # `release.yml` runs these tests on the commit it releases.
+  workflow_call:
+    inputs:
+      release:
+        description: Set by the release workflow. No caches are restored or saved.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# In a called workflow the `github` context is the caller's, so only the input tells a
+# call apart. A call gets a group of its own run: it cannot cancel, or be cancelled by,
+# a push or pull request run, or wait on its caller's group.
+concurrency:
+  group: ${{ inputs.release && format('release-test-{0}', github.run_id) || format('{0}-{1}-{2}', github.workflow, github.event_name, github.event.pull_request.number || github.ref) }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Enough debug information to locate a failure, with faster builds and smaller caches.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+# Caches are saved only by runs on `main`. Pull requests restore them, and don't use
+# up the repository's cache space with copies of their own. The headless browser is not
+# cached: Playwright advises against it, as restoring takes about as long as downloading.
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      # One platform's failure must not hide the other's result.
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04 # x64
+            shell-dir: chrome-headless-shell-linux64
+          - os: macos-26 # arm64
+            shell-dir: chrome-headless-shell-mac-arm64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the tools in `mise.toml`
+        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          version: 2026.11.14
+          cache: ${{ !inputs.release }}
+          cache_save: ${{ github.ref == 'refs/heads/main' }}
+
+      # Compiled dependencies and Cargo's downloads. It must come after the Rust version
+      # is set, which is part of the cache key, as are the platform and `Cargo.lock`.
+      - name: Cache Rust dependencies
+        if: ${{ !inputs.release }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # Cheap checks come before the browser download and the longer builds.
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+
+      # The same on every platform, so once is enough. A newly published advisory can
+      # fail this without any change here.
+      - name: Check dependencies
+        if: runner.os == 'Linux'
+        run: cargo deny --locked check
+
+      # `mise.toml` sets the Playwright version, which fixes the browser revision below.
+      # Change them together.
+      - name: Install headless Chromium
+        timeout-minutes: 8
+        env:
+          CHROMIUM_REVISION: "1255"
+          SHELL_DIR: ${{ matrix.shell-dir }}
+        run: |
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/ms-playwright"
+          playwright install --with-deps chromium-headless-shell
+          browser="$PLAYWRIGHT_BROWSERS_PATH/chromium_headless_shell-$CHROMIUM_REVISION/$SHELL_DIR/chrome-headless-shell"
+          if [ ! -x "$browser" ]; then
+            echo "::error::Headless Chromium is missing at $browser"
+            exit 1
+          fi
+          echo "SCUTTLE_MCP_BROWSER=$browser" >> "$GITHUB_ENV"
+
+      # The server discards the browser's stderr, so a launch problem is shown here.
+      # Ubuntu's AppArmor can block the user namespaces Chromium's sandbox needs. The
+      # restriction is lifted only if the browser cannot start, on this throwaway
+      # runner. The product never gets `--no-sandbox`.
+      - name: Check that headless Chromium starts
+        timeout-minutes: 3
+        run: |
+          start() { "$SCUTTLE_MCP_BROWSER" --headless=new --disable-gpu --dump-dom about:blank; }
+          if [ "$RUNNER_OS" != Linux ]; then
+            start
+            exit 0
+          fi
+          sysctl kernel.apparmor_restrict_unprivileged_userns || true
+          if start; then
+            echo "::notice::Chromium started with the runner's default user namespace setting"
+          else
+            echo "::notice::Chromium did not start; lifting the AppArmor user namespace restriction"
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            start
+          fi
+
+      - run: cargo build --release --locked
+
+      # Unfiltered, so that Cargo also builds the server that the unit tests start.
+      - run: cargo nextest run --locked
+
+      - name: Browser tests
+        run: cargo nextest run --locked --run-ignored only
+
+      # `--release` makes Cargo point these tests at target/release/scuttle-mcp.
+      - name: Real-server tests against the release build
+        run: cargo nextest run --release --locked --test guarded_server --test limits --run-ignored all
+
+  hooks:
+    name: hooks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      # Install only what is asked for below, not everything in `mise.toml`.
+      MISE_AUTO_INSTALL: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the tools the hooks use
+        id: mise
+        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          version: 2026.11.14
+          install_args: actionlint shellcheck prek
+          cache: ${{ !inputs.release }}
+          cache_save: ${{ github.ref == 'refs/heads/main' }}
+
+      # Runs the commit hooks on every file. The downloaded hooks are cached, except for
+      # a release: this action caches unless told not to. The test jobs already run the
+      # Cargo checks. The prek version is the one in `mise.toml`.
+      - name: Run the hooks
+        uses: j178/prek-action@7b101f8338a08d2bd6fdb3625e4e7692428763a3 # v3.1.1
+        with:
+          prek-version: ${{ steps.mise.outputs.prek }}
+          cache: ${{ !inputs.release }}
+        env:
+          SKIP: cargo-fmt,cargo-clippy
+
+  # The release scripts and the installer, with fakes in place of GitHub, crates.io and
+  # the MCP Registry: no secrets, and nothing is published. Packaging needs macOS's tar.
+  # The one request of the tests themselves downloads the schema of `server.json`.
+  release-tooling:
+    name: release tooling
+    runs-on: macos-26
+    timeout-minutes: 15
+    env:
+      # Install only what is asked for below, not everything in `mise.toml`.
+      MISE_AUTO_INSTALL: "false"
+      MISE_TASK_RUN_AUTO_INSTALL: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the tools the release tests use
+        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          version: 2026.11.14
+          install_args: >-
+            rust python uv shellcheck aqua:jqlang/jq aqua:mikefarah/yq pipx:check-jsonschema
+          cache: ${{ !inputs.release }}
+          cache_save: ${{ github.ref == 'refs/heads/main' }}
+
+      - run: mise run test:release-tooling

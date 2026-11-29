@@ -1,0 +1,62 @@
+# Git hooks, run by prek. Install them with `prek install`; run them on every file with
+# `mise run hooks`. Browser and release tests are not here: use `mise run check`.
+# Downloaded hooks are pinned to commits. Local hooks use the tools in `mise.toml`.
+default_install_hook_types: [pre-commit, pre-push]
+default_stages: [pre-commit]
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c # v6.0.0
+    hooks:
+      - id: check-added-large-files
+      - id: check-case-conflict
+      - id: check-merge-conflict
+      - id: check-toml
+      - id: check-yaml
+      - id: detect-private-key
+      - id: end-of-file-fixer
+      - id: mixed-line-ending
+        args: [--fix=lf]
+      - id: trailing-whitespace
+        # Two trailing spaces are a line break in Markdown.
+        args: [--markdown-linebreak-ext=md]
+
+  - repo: https://github.com/crate-ci/typos
+    rev: 276087d9a4f06398b3e04825487805e2d7375888 # v1.52.2
+    hooks:
+      - id: typos
+        # Report only. The hook's default would rewrite files.
+        args: [--force-exclude]
+
+  - repo: https://github.com/zizmorcore/zizmor-pre-commit
+    rev: c7d31dc612dffdd4d3b2f2b88b9660d3ab057ee8 # v1.33.1
+    hooks:
+      - id: zizmor
+
+  - repo: local
+    hooks:
+      - id: cargo-fmt
+        name: cargo fmt
+        entry: mise exec -- cargo fmt --check
+        language: system
+        types: [rust]
+        pass_filenames: false
+      - id: cargo-clippy
+        name: cargo clippy
+        entry: mise exec -- cargo clippy --all-targets --locked -- -D warnings
+        language: system
+        files: '(\.rs|^Cargo\.(toml|lock))$'
+        pass_filenames: false
+      - id: actionlint
+        name: actionlint
+        entry: mise exec -- actionlint
+        language: system
+        files: '^\.github/workflows/'
+        pass_filenames: false
+      - id: cargo-nextest
+        name: cargo nextest
+        entry: mise exec -- cargo nextest run --locked
+        language: system
+        stages: [pre-push]
+        pass_filenames: false
+        always_run: true

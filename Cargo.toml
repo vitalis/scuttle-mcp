@@ -1,0 +1,49 @@
+[package]
+name = "scuttle-mcp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+description = "MCP server that lets AI agents read web pages, PDFs and images, with optional search"
+repository = "https://github.com/vitalis/scuttle-mcp"
+readme = "README.md"
+keywords = ["mcp", "web", "fetch", "pdf", "ai"]
+categories = ["command-line-utilities", "web-programming"]
+# Development and CI files are not part of the published crate.
+exclude = [
+  ".github/",
+  ".gitignore",
+  ".pre-commit-config.yaml",
+  "_typos.toml",
+  "deny.toml",
+  "docs/assets/",
+  "mise.toml",
+  "renovate.json",
+  "scripts/",
+  "server.json",
+  "tests/installer/",
+  "tests/release/",
+]
+
+[dependencies]
+base64 = "0.22"
+hayro = "0.9.0"
+html2text = "0.17.4"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "client", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+if-addrs = "0.15.0"
+ipnet = "2.12"
+libc = "0.2"
+pdf-extract = "0.12.1"
+reqwest = { version = "0.13.5", features = ["json", "query", "gzip", "brotli"] }
+rmcp = { version = "3.11.0", features = ["server", "transport-io"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "process", "io-util", "net", "sync"] }
+tokio-util = "0.7"
+
+[dev-dependencies]
+# Lets a test skip the browser deadline.
+tokio = { version = "1", features = ["test-util"] }

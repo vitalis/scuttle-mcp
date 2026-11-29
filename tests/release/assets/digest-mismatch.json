@@ -1,0 +1,22 @@
+{
+  "assets": [
+    {
+      "name": "SHA256SUMS",
+      "size": 5,
+      "digest": "sha256:c001d0d1d2da2d23b87521529826ff1bb00c6afaac20b652c0871905c84d1508",
+      "state": "uploaded"
+    },
+    {
+      "name": "scuttle-mcp-installer.sh",
+      "size": 10,
+      "digest": "sha256:82a8f86fce67941686c364ddfa56423b39422a87e1336aa8d7d1ef18f4eca1c4",
+      "state": "uploaded"
+    },
+    {
+      "name": "scuttle-mcp-v1.2.3-aarch64-apple-darwin.tar.gz",
+      "size": 8,
+      "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "state": "uploaded"
+    }
+  ]
+}
