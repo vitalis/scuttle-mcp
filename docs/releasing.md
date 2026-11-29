@@ -22,7 +22,16 @@ Needed once, after the repository is public and before the first tag. The names 
 `sh scripts/release/check-settings.sh` checks all four. While no release is published, it also checks that the two variables below are unset. A setting that it can't read, or that GitHub's answer leaves out, whether administrators can bypass included, fails it. It only reads, and needs `gh` signed in with admin access. Save the output of its first passing run here:
 
 ```text
-(not run against the finished settings yet)
+check-settings: ok immutable-releases: on
+check-settings: ok tag-ruleset: deletion is blocked for everyone
+check-settings: ok tag-ruleset: update is blocked for everyone
+check-settings: ok tag-ruleset: non_fast_forward is blocked for everyone
+check-settings: ok tag-ruleset: creation is restricted to the owner
+check-settings: ok environment-reviewer: vitalis is the only required reviewer
+check-settings: ok environment-admin-bypass: administrators cannot bypass the protection
+check-settings: ok environment-tags: only tags v* can deploy
+check-settings: ok publishing-variables: unset, as the first release needs
+check-settings: ok, vitalis/scuttle-mcp is ready for a release tag
 ```
 
 The workflow also reads two repository variables. Leave both unset for v0.1.0:
@@ -34,9 +43,9 @@ The workflow also reads two repository variables. Leave both unset for v0.1.0:
 
 ## Before the first release
 
-The repository must be public, CI green and the planned hardening done. Then start a dry run on the release-prep branch of step 1 below, once `release.yml` is on `main` (`gh workflow run release.yml --ref BRANCH`).
+The repository must be public, CI green and the planned hardening done. Then start a dry run (`gh workflow run release.yml --ref BRANCH`) on the release-prep branch of step 1 below, or on `main` if its changes are there already. For v0.1.0, a dry run on `main` passed on 2026-11-29 ([run 46289860279](https://github.com/vitalis/scuttle-mcp/actions/runs/46289860279), commit `a507230`).
 
-`plan` also checks the install command in `README.md` and `docs/install.md`. Until the release-prep commit, which brings them in, a dry run stops at `plan`.
+`plan` also checks the install command in `README.md` and `docs/install.md`. A dry run stops there if either is missing or wrong.
 
 Check that:
 
@@ -70,7 +79,7 @@ They can't catch:
 - Add a `## X.Y.Z` section to `CHANGELOG.md`. It becomes the release notes. If an earlier tag was never released, say so.
 - Change every versioned URL and command in `README.md` and `docs/install.md`.
 
-The tagged README names download URLs that don't work until the release is published, so push the tag straight after this commit merges. For v0.1.0, this commit is also the one that brings in the README's install instructions and `docs/install.md`: don't put them on a public `main` before it.
+The tagged README names download URLs that don't work until the release is published, so push the tag straight after this commit merges. For v0.1.0, the README's install instructions and `docs/install.md` are on `main` already, so their download URLs don't work until it is published.
 
 ### 2. Checks
 
@@ -78,9 +87,12 @@ On the merged `main`, with a clean tree and green CI:
 
 ```sh
 mise run release:check
+mise run lint:deps
 mise run test:release-tooling
 sh scripts/release/check-settings.sh
 ```
+
+The tag's run repeats `cargo deny` against the current advisory database, so run `lint:deps` just before tagging: a new advisory found after the push uses up the version.
 
 **If `check-settings.sh` fails, push no tag.** It is the only thing that shows, before the run, that the approval pause will happen.
 
@@ -112,7 +124,7 @@ Every later job needs `approve`. See [When something fails](#when-something-fail
 
 The second check is there because the history belongs to the whole run, not to one attempt: after "Re-run all jobs", which builds new files, your earlier approval is still in it. **What the checks can't see** is the settings at the moment the job started. If protection was off then and was back before the check ran (it runs after the job's tools are installed), or if GitHub let a later attempt of a protected environment through without asking again, the checks pass on the earlier approval. How GitHub treats a repeated attempt has not been tried. So if `approve` runs without pausing, whatever it reports, cancel the run and find out why.
 
-While it waits, check the draft on GitHub: the notes, and exactly three files (one archive for each target, the installer and `SHA256SUMS`) with plausible sizes. Then approve. To reject it, reject the deployment, delete the draft, fix the cause and release the next patch version.
+While it waits, check the draft on GitHub: that the tag has only one draft (a failed GitHub read can make the job create a second), the notes, and exactly three files (one archive for each target, the installer and `SHA256SUMS`) with plausible sizes. Then approve. To reject it, reject the deployment, delete the draft, fix the cause and release the next patch version.
 
 A waiting run holds back any other run for the same tag. `publish-crate` uses the same environment, so it may ask for a second approval.
 
@@ -157,6 +169,8 @@ After the crate is on crates.io (the registry checks its README for the `mcp-nam
 2. Run the workflow on the tag: `gh workflow run release.yml --ref vX.Y.Z`. Approve it.
 3. Check that the registry returns `io.github.vitalis/scuttle-mcp` at that version.
 
+A dispatch on the tag runs all the tests again, with the tag's `Cargo.lock` and `deny.toml` but the current advisory database, runner images and downloads. If something that changed after the release makes them fail, no run on that tag reaches `publish-registry`: publish its `server.json` by hand with `mcp-publisher publish`, or release the next patch version. The hand publish has not been tried.
+
 For v0.1.1 and later, with both variables set, one tag push and the approval publish everything.
 
 ## When something fails
@@ -176,7 +190,8 @@ A new run on a published tag leaves the release alone. It builds and tests, but 
 | `approve` rejected | A draft, or on an already published tag, the published release | For a draft: delete it, fix, release the next patch version. For a published release: delete nothing; start a new run when ready |
 | `attest` | A draft, maybe some public log entries | Re-run. If the workflow needs a fix: delete the draft and release the next patch version. Unused log entries are harmless |
 | `publish-release`, before publishing | A draft | Re-run. If it reports that the draft differs from the bundle, or that the tag points to another commit, find out who changed it before doing anything else. If GitHub reports no digest for a file, re-run later: it is never published without one |
-| `publish-release`, after publishing | Published | Re-run: it verifies and goes on. If verification still fails, or the release changed while it was published, delete nothing: edit the notes to say "do not use", and release the next patch version |
+| `publish-release`, after publishing | Published | Re-run: it verifies and goes on. If verification still fails, or the release really changed while it was published (see the next row), delete nothing: edit the notes to say "do not use", and release the next patch version |
+| `publish-release` reports "the release changed while it was published" | Published | First **Re-run failed jobs** and read the lines above the message: a failed read after publishing gives the same message. A real difference prints `compare-assets:` with a digest or size difference, no digest, or a missing or extra file. A failed read shows `gh`'s error and `cannot read the assets`. Only a real difference calls for the "after publishing" steps |
 | `publish-release` says the published release differs from this run's bundle | Published, and this run built other files | Don't force it. Find out which run published it. If that explains it, start a new run on the tag for the remaining channels: it makes all the checks of a published release listed above. If one of them fails, treat it as "after publishing" |
 | `verify-crate` | Release live, no crate | Re-run. If the package at the tag does not build, the version stays on GitHub only: say so in the release notes, and fix it in the next version |
 | `publish-crate` | Release live, no crate | Re-run: it skips a version crates.io has. If crates.io rejects the crate for good, say in the release notes that the version is on GitHub only, and fix it in the next version. If trusted publishing fails for 0.1.1, publish it by hand once with a short-lived token |
