@@ -23,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 use worker::{Failure, Job, Limits};
 
 mod config;
+mod html;
 mod network;
 mod proxy;
 mod sweep;
@@ -31,6 +32,8 @@ mod worker;
 const MAX_BYTES: usize = 20_000_000;
 const MAX_CHARS: usize = 100_000;
 const MAX_LINK_BYTES: usize = 4096;
+/// The longest media type that an error message repeats.
+const MAX_MEDIA_TYPE_BYTES: usize = 100;
 const HTML_LIMITS: Limits = Limits {
     time: Duration::from_secs(5),
     memory: 1 << 30,
@@ -403,8 +406,10 @@ impl WebTools {
         worker::run(&self.worker, job, input, limits).await
     }
 
-    async fn html_text(&self, html: Vec<u8>) -> Result<String, String> {
-        match self.parse(Job::Html, html, HTML_LIMITS).await {
+    /// Converts a page that was read from `page_url`.
+    async fn html_text(&self, page_url: &str, html: Vec<u8>) -> Result<String, String> {
+        let input = worker::html_input(page_url, html);
+        match self.parse(Job::Html, input, HTML_LIMITS).await {
             Ok(text) => Ok(String::from_utf8_lossy(&text).into_owned()),
             Err(Failure::TimedOut) => Err("HTML page took too long to convert".into()),
             Err(Failure::OutOfMemory) => Err("HTML page needs too much memory to convert".into()),
@@ -446,7 +451,8 @@ impl WebTools {
         let _request = wait_in_line(&self.admitted, &self.requests).await?;
         if render_js {
             let html = self.render_javascript(url.as_str(), reach).await?;
-            let text = self.html_text(html).await?;
+            // The URL after any redirects is not known for a rendered page.
+            let text = self.html_text(url.as_str(), html).await?;
             return Ok(vec![ContentBlock::text(text_result(
                 url.as_str(),
                 None,
@@ -498,10 +504,19 @@ impl WebTools {
             || content_type.contains("xml")
             || content_type.contains("xhtml"))
         {
-            return Err(format!("Unsupported response content type (HTTP {status})"));
+            // The server chooses this text and an agent reads it, so only a short
+            // media type is repeated.
+            let named = if is_media_type(&media_type) {
+                format!(" {media_type}")
+            } else {
+                String::new()
+            };
+            return Err(format!(
+                "Unsupported response content type{named} (HTTP {status})"
+            ));
         }
         let text = if content_type.contains("html") {
-            self.html_text(bytes).await?
+            self.html_text(&final_url, bytes).await?
         } else {
             String::from_utf8_lossy(&bytes).into_owned()
         };
@@ -550,6 +565,20 @@ impl WebTools {
             ContentBlock::image(BASE64.encode(image), "image/png"),
         ])
     }
+}
+
+/// Whether `value` is a short `type/subtype`, with names as RFC 6838 restricts them.
+fn is_media_type(value: &str) -> bool {
+    let is_name = |name: &str| {
+        name.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&byte))
+    };
+    value.len() <= MAX_MEDIA_TYPE_BYTES
+        && value
+            .split_once('/')
+            .is_some_and(|(kind, subtype)| is_name(kind) && is_name(subtype))
 }
 
 fn render_pdf_page(bytes: Vec<u8>, page: u32) -> Result<Vec<u8>, String> {

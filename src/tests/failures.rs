@@ -85,12 +85,13 @@ async fn html_conversion_is_stopped_after_five_seconds() {
     assert!(expected.contains(&waited), "{waited:?}");
 }
 
+/// No page is known that the converter refuses, so the child's refusal is a script's.
 #[tokio::test]
 async fn html_that_cannot_be_converted_is_an_error() {
-    // Each level takes some of the output width, until none is left.
-    let html = format!("{}deep text", "<blockquote>".repeat(200));
-    let url = fixture(200, "text/html", html.into_bytes(), "");
-    let result = web(&url).fetch(fetch(&named(&url))).await;
+    let directory = tempfile::tempdir().unwrap();
+    let tools = tools_with_child(directory.path(), "printf -- '-converter reason'");
+    let url = fixture(200, "text/html", b"<p>x</p>".to_vec(), "");
+    let result = tools.fetch(fetch(&named(&url))).await;
     assert_eq!(result.unwrap_err(), "Could not read the HTML page");
 }
 

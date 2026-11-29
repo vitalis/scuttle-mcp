@@ -2213,6 +2213,7 @@ dependencies = [
  "base64 0.22.1",
  "hayro",
  "html2text",
+ "html5ever",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -2227,6 +2228,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "unicode-width",
 ]
 
 [[package]]

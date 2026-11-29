@@ -5,6 +5,7 @@ mod environment;
 #[path = "../tests/support/process.rs"]
 mod process;
 
+mod conversion;
 mod failures;
 mod isolated;
 mod queue;
@@ -96,6 +97,7 @@ pub(crate) fn built_server() -> PathBuf {
     let built = modified(&server).expect("run `cargo test`, which builds the server");
     for source in [
         "src/config.rs",
+        "src/html.rs",
         "src/main.rs",
         "src/network.rs",
         "src/proxy.rs",
@@ -557,7 +559,13 @@ async fn fetch_renders_javascript_in_browser() {
             .unwrap();
         let json: serde_json::Value = serde_json::from_str(&text_content(&result)).unwrap();
         assert_eq!(json["kind"], "rendered_html");
-        assert!(json["content"].as_str().unwrap().contains("browser test"));
+        let content = json["content"].as_str().unwrap();
+        assert!(content.contains("browser test"));
+        // Links are resolved against the requested URL.
+        assert!(
+            content.contains("[1]: https://example.com/login"),
+            "{content}"
+        );
         assert!(json["status"].is_null());
         return;
     }
@@ -565,7 +573,7 @@ async fn fetch_renders_javascript_in_browser() {
     let browser = dir.path().join("browser");
     std::fs::write(
         &browser,
-        "#!/bin/sh\nprintf '<html><body>browser test</body></html>'\n",
+        "#!/bin/sh\nprintf '<html><body>browser test <a href=\"/login\">in</a></body></html>'\n",
     )
     .unwrap();
     std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1239,13 +1247,18 @@ const ROOMY: Limits = Limits {
     memory: 1 << 30,
 };
 
+/// An HTML page as the server sends it to a child.
+fn page_input(page: &[u8]) -> Vec<u8> {
+    worker::html_input("https://example.com/", page.to_vec())
+}
+
 async fn job(job: Job, input: Vec<u8>, limits: Limits) -> Result<Vec<u8>, Failure> {
     worker::run(&built_server(), job, input, limits).await
 }
 
 #[tokio::test]
 async fn jobs_return_results_and_report_why_they_fail() {
-    let text = job(Job::Html, b"<p>hello</p>".to_vec(), ROOMY)
+    let text = job(Job::Html, page_input(b"<p>hello</p>"), ROOMY)
         .await
         .unwrap();
     assert!(String::from_utf8(text).unwrap().contains("hello"));
@@ -1260,7 +1273,9 @@ async fn jobs_return_results_and_report_why_they_fail() {
 #[tokio::test]
 async fn job_output_is_capped_just_past_the_text_limit() {
     let html = format!("<p>{}</p>", "word ".repeat(MAX_CHARS));
-    let text = job(Job::Html, html.into_bytes(), ROOMY).await.unwrap();
+    let text = job(Job::Html, page_input(html.as_bytes()), ROOMY)
+        .await
+        .unwrap();
     assert_eq!(
         String::from_utf8(text).unwrap().chars().count(),
         MAX_CHARS + 1
@@ -1275,7 +1290,12 @@ async fn job_stops_at_its_time_limit() {
         ..ROOMY
     };
     let started = std::time::Instant::now();
-    let result = job(Job::Html, "<div>".repeat(100_000).into_bytes(), limits).await;
+    let result = job(
+        Job::Html,
+        page_input("<div>".repeat(100_000).as_bytes()),
+        limits,
+    )
+    .await;
     assert_eq!(result, Err(Failure::TimedOut));
     assert!(started.elapsed() < Duration::from_secs(3));
 }
@@ -1286,7 +1306,7 @@ async fn job_stops_at_its_memory_limit() {
         memory: 8 << 20,
         ..ROOMY
     };
-    let html = "<p>x</p>".repeat(100_000).into_bytes();
+    let html = page_input("<p>x</p>".repeat(100_000).as_bytes());
     assert_eq!(
         job(Job::Html, html, limits).await,
         Err(Failure::OutOfMemory)
@@ -1649,7 +1669,8 @@ async fn parsing_child_reads_no_more_than_the_download_cap() {
     let mut html = b"<p>start</p><!--".to_vec();
     html.resize(MAX_BYTES, b'x');
     html.extend_from_slice(b"--><p>past the cap</p>");
-    let text = job(Job::Html, html, ROOMY).await.unwrap();
+    let input = worker::html_input("https://example.com/", html);
+    let text = job(Job::Html, input, ROOMY).await.unwrap();
     let text = String::from_utf8(text).unwrap();
     assert!(
         text.contains("start") && !text.contains("past the cap"),

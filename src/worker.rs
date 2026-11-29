@@ -9,7 +9,7 @@
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     ffi::OsString,
-    io::{Cursor, Read, Write},
+    io::{BufRead, Read, Write},
     os::unix::process::{CommandExt, parent_id},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
@@ -27,7 +27,7 @@ use tokio::{
 };
 
 use crate::{
-    MAX_BYTES, MAX_CHARS, render_pdf_page,
+    MAX_BYTES, MAX_CHARS, MAX_LINK_BYTES, html, render_pdf_page,
     sweep::{self, Run},
 };
 
@@ -111,6 +111,32 @@ unsafe impl GlobalAlloc for CappedAllocator {
 #[global_allocator]
 static ALLOCATOR: CappedAllocator = CappedAllocator;
 
+/// The input of a `Job::Html`: the page's URL on a line of its own, then the page.
+/// The URL can hold secrets, so it is not an argument, which the process list shows.
+/// One too long to repeat in links is left out.
+pub fn html_input(page_url: &str, mut page: Vec<u8>) -> Vec<u8> {
+    let page_url = if page_url.len() <= MAX_LINK_BYTES && !page_url.contains('\n') {
+        page_url
+    } else {
+        ""
+    };
+    page.splice(0..0, page_url.bytes().chain(*b"\n"));
+    page
+}
+
+/// Reads the first line that `html_input` wrote.
+fn read_page_url(input: &mut impl BufRead) -> Option<String> {
+    let mut line = Vec::new();
+    input
+        .take(MAX_LINK_BYTES as u64 + 1)
+        .read_until(b'\n', &mut line)
+        .ok()?;
+    if line.pop() != Some(b'\n') {
+        return None;
+    }
+    String::from_utf8(line).ok()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Job {
     Html,
@@ -127,11 +153,12 @@ impl Job {
         }
     }
 
-    fn run(self, input: Vec<u8>) -> Result<Vec<u8>, String> {
+    /// `page_url` is where an HTML page came from, and empty for other jobs.
+    fn run(self, page_url: &str, input: Vec<u8>) -> Result<Vec<u8>, String> {
         // One character over the limit lets the server report truncation.
         let limited = |text: String| text.chars().take(MAX_CHARS + 1).collect::<String>().into();
         match self {
-            Job::Html => html2text::from_read(Cursor::new(input), 100)
+            Job::Html => html::to_text(&input, page_url)
                 .map(limited)
                 .map_err(|_| "Could not read the HTML page".into()),
             Job::PdfText => pdf_extract::extract_text_from_mem(&input)
@@ -347,12 +374,14 @@ fn job_child(mut arguments: impl Iterator<Item = String>) -> Option<i32> {
         }
     });
     ALLOCATION_LIMIT.store(memory, Ordering::Relaxed);
+    let mut stdin = std::io::stdin().lock();
+    let page_url = match job {
+        Job::Html => read_page_url(&mut stdin)?,
+        Job::PdfText | Job::PdfPage(_) => String::new(),
+    };
     let mut input = Vec::new();
-    std::io::stdin()
-        .take(MAX_BYTES as u64)
-        .read_to_end(&mut input)
-        .ok()?;
-    let (prefix, body) = match job.run(input) {
+    stdin.take(MAX_BYTES as u64).read_to_end(&mut input).ok()?;
+    let (prefix, body) = match job.run(&page_url, input) {
         Ok(result) => (b'+', result),
         Err(reason) => (b'-', reason.into_bytes()),
     };
