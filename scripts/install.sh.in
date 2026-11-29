@@ -119,7 +119,7 @@ install_server() {
   archive=$tmp/$top.tar.gz
   url=https://github.com/$REPO/releases/download/v$VERSION/$top.tar.gz
   echo "Downloading $url"
-  curl --proto '=https' --tlsv1.2 -fL --retry 3 -o "$archive" "$url" ||
+  curl --proto '=https' --tlsv1.2 -fL --no-progress-meter --retry 3 -o "$archive" "$url" ||
     die "download failed: $url"
 
   actual=$(file_sha256 "$archive") || die "cannot hash the download"

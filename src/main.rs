@@ -14,7 +14,7 @@ use rmcp::{
     ServiceExt,
     handler::server::wrapper::Parameters,
     model::{CallToolResult, ContentBlock},
-    schemars, tool, tool_router,
+    schemars, tool, tool_handler, tool_router,
     transport::stdio,
 };
 use serde::{Deserialize, Serialize};
@@ -131,7 +131,7 @@ fn fetch_error(error: &reqwest::Error, refusal: &str, fallback: &str) -> String 
 
 fn client_builder() -> reqwest::ClientBuilder {
     Client::builder()
-        .user_agent("scuttle-mcp/0.1.0")
+        .user_agent(concat!("scuttle-mcp/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(30))
 }
 
@@ -241,7 +241,7 @@ fn response_error(message: impl Into<String>) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(message.into())])
 }
 
-#[tool_router(server_handler)]
+#[tool_router]
 impl WebTools {
     #[tool(
         description = "Search the web using the configured SearXNG service. Returns source titles, URLs and snippets."
@@ -285,6 +285,11 @@ impl WebTools {
         }
     }
 }
+
+// The name must be given: by default the server reports the MCP library's name and
+// version. With only a name, the version is this crate's.
+#[tool_handler(name = "scuttle-mcp")]
+impl rmcp::ServerHandler for WebTools {}
 
 impl WebTools {
     /// The tools as the server runs them.

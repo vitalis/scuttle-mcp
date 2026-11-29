@@ -386,7 +386,7 @@ for shell in "$@"; do
     report "no Chromium step"
   [ "$(find "$home" -type f | wc -l | tr -d ' ')" = 1 ] || report "wrote other files in HOME"
   base=https://github.com/vitalis/scuttle-mcp/releases/download/v1.2.3
-  if ! grep -qF -- "--proto =https --tlsv1.2 -fL --retry 3 -o " "$case_dir/curl.log" ||
+  if ! grep -qF -- "--proto =https --tlsv1.2 -fL --no-progress-meter --retry 3 -o " "$case_dir/curl.log" ||
     ! grep -qF " $base/$archive" "$case_dir/curl.log"; then
     report "curl was not run as designed: $(cat "$case_dir/curl.log")"
   fi
