@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.2
 
 - Link targets in HTML footnotes are no longer wrapped.
 - HTML from pages without tables is no longer wrapped at 100 columns. Paragraphs, headings and list items are no longer broken to fit, and words, URLs and preformatted lines, including rendered plain text, are no longer split. Pages with tables are still wrapped at 100 columns, so long words and lines on them can still be split.

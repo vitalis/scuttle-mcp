@@ -378,7 +378,7 @@ jobs:
       - name: Build the package as crates.io would receive it
         run: cargo package --locked
 
-  # Trusted publishing starts with 0.1.1: crates.io needs the first publish by hand.
+  # Trusted publishing starts after the first version: crates.io needs the first publish by hand.
   publish-crate:
     name: publish crate
     needs: [plan, approve, publish-release, verify-crate]

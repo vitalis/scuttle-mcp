@@ -3,12 +3,12 @@
   "name": "io.github.vitalis/scuttle-mcp",
   "title": "Scuttle",
   "description": "MCP server that lets AI agents read web pages, PDFs and images, with optional search",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "packages": [
     {
       "registryType": "cargo",
       "identifier": "scuttle-mcp",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "transport": {
         "type": "stdio"
       }
