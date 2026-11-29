@@ -1,6 +1,6 @@
 # Installing
 
-The release has a build for macOS on Apple silicon (`aarch64-apple-darwin`). On other platforms, [build from source](#building-from-source). An earlier version of the test suite passed once on arm64 Ubuntu 24.04 in a container with Playwright's headless shell; Linux is otherwise untested. Windows is unsupported.
+The release has a build for macOS on Apple silicon (`aarch64-apple-darwin`). On other platforms, [build from source](#building-from-source). On Linux, CI runs the tests on x86_64 Ubuntu 24.04; for `render_js`, see [Rendering fails on Ubuntu 23.10 or later](troubleshooting.md#rendering-fails-on-ubuntu-2310-or-later). Other distributions are untested. Windows is unsupported.
 
 ## Installer
 
