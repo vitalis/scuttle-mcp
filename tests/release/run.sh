@@ -106,6 +106,8 @@ docs/install.md|version-refs|[release](https://github.com/vitalis/scuttle-mcp/re
 docs/install.md|version-refs|[docs](https://github.com/vitalis/scuttle-mcp/blob/v1.2.2/docs/security.md)
 README.md|version-refs|https://github.com/vitalis/scuttle-mcp/blob/main/docs/security.md
 CHANGELOG.md|version-refs|[docs](https://github.com/vitalis/scuttle-mcp/blob/v1.2.2/docs/security.md)
+README.md|version-refs|tar -xzf scuttle-mcp-v1.2.2-aarch64-apple-darwin.tar.gz
+docs/install.md|version-refs|grep ' scuttle-mcp-v1.2.2-aarch64-apple-darwin.tar.gz$' SHA256SUMS
 CASES
 changed relative-link CHANGELOG.md 'See [Security](docs/security.md).'
 expect_check "relative link in the release notes" changelog "relative link: docs/security.md" \

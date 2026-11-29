@@ -161,14 +161,17 @@ done <<EOF_LINKS
 $relative
 EOF_LINKS
 
-# 6. Every other place that names the version: the commands that verify a download, and
-# the links to the release and to files at the tag.
+# 6. Every other place that names the version: the commands that verify a download, the
+# names of the archives, and the links to the release and to files at the tag.
 # references TEXT: each such reference in TEXT, one to a line, ending with the version.
 references() {
   printf '%s\n' "$1" | grep -oE \
     -e 'gh release verify(-asset)? +v[0-9][0-9A-Za-z._-]*' \
     -e '--source-ref[ =]+refs/tags/[0-9A-Za-z._-]+' \
     -e 'github\.com/vitalis/scuttle-mcp/(releases/tag|blob)/[0-9A-Za-z._-]+'
+  # An archive's name ends with its target, which is removed to leave the version.
+  printf '%s\n' "$1" | grep -oE 'scuttle-mcp-v[0-9][0-9A-Za-z.-]*-(aarch64|x86_64)-' |
+    sed -E 's/-(aarch64|x86_64)-$//; s/^scuttle-mcp-/archive /'
 }
 for file in README.md docs/install.md CHANGELOG.md; do
   case $file in
