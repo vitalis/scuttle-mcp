@@ -157,7 +157,6 @@ impl Refused {
         }
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "read by the DevTools client"))]
     pub fn from_name(name: &str) -> Option<Self> {
         [
             Refused::PrivateAddress,

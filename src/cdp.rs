@@ -6,12 +6,6 @@
 //! The browser shows hostile pages. What it reports is bounded here and kept in state
 //! that does not grow with the number of events.
 
-// Nothing outside the tests uses this yet.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the browser supervisor will use this")
-)]
-
 use std::{
     collections::VecDeque,
     io::{BufRead, ErrorKind},
@@ -30,8 +24,11 @@ use crate::{
 
 // ---------------------------------------------------------------------- framing
 
-/// The longest message accepted: a page of `MAX_BYTES` can double in JSON escapes.
-pub const MAX_MESSAGE_BYTES: usize = 2 * MAX_BYTES + 64 * 1024;
+/// The longest message accepted. Chromium writes every UTF-16 unit outside ASCII as
+/// the six bytes of `\uXXXX`, so text takes at most three bytes here for each of its
+/// bytes in UTF-8, and this holds any page of `MAX_BYTES`. Most control characters
+/// take six, so a page made mostly of those is too large well before that.
+pub const MAX_MESSAGE_BYTES: usize = 3 * MAX_BYTES + 64 * 1024;
 
 #[derive(Debug, PartialEq)]
 pub enum ReadError {
@@ -72,6 +69,10 @@ pub fn read_message(reader: &mut impl BufRead, cap: usize) -> Result<Option<Vec<
 }
 
 // ------------------------------------------------------------------------ queue
+
+/// The queue's budget in bytes. It is below `MAX_MESSAGE_BYTES`: a longer message
+/// enters only an empty queue, so only one such message is ever queued.
+pub const QUEUE_BYTES: usize = 2 * MAX_BYTES + 64 * 1024;
 
 /// Passes messages from the thread that reads them to the controller. The bound is in
 /// bytes: a bound on their number would allow that many of the largest ones.
@@ -161,6 +162,11 @@ impl Drop for Sender {
 }
 
 impl Receiver {
+    /// How many messages are waiting.
+    pub fn len(&self) -> usize {
+        self.0.state().messages.len()
+    }
+
     pub fn recv_timeout(&self, time: Duration) -> Result<Queued, Empty> {
         let shared = &self.0;
         let waiting = |state: &mut State| state.sending && state.messages.is_empty();
@@ -563,8 +569,10 @@ struct Serialized {
 }
 
 /// A string from JavaScript, which can hold half of a surrogate pair. Reading it as
-/// text would fail the whole message, so each such half is replaced.
-struct Lossy(String);
+/// text would fail the whole message, so each such half is replaced, by up to three
+/// replacement characters: nine bytes in place of three. `None` is a string of more
+/// than `MAX_BYTES` before that, which is too long for a page and is not copied.
+struct Lossy(Option<String>);
 
 impl<'de> Deserialize<'de> for Lossy {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -577,14 +585,17 @@ impl<'de> Deserialize<'de> for Lossy {
             }
 
             fn visit_bytes<E: de::Error>(self, bytes: &[u8]) -> Result<Lossy, E> {
-                Ok(Lossy(match std::str::from_utf8(bytes) {
+                if bytes.len() > MAX_BYTES {
+                    return Ok(Lossy(None));
+                }
+                Ok(Lossy(Some(match std::str::from_utf8(bytes) {
                     Ok(text) => text.to_owned(),
                     Err(_) => String::from_utf8_lossy(bytes).into_owned(),
-                }))
+                })))
             }
 
             fn visit_str<E: de::Error>(self, text: &str) -> Result<Lossy, E> {
-                Ok(Lossy(text.to_owned()))
+                Ok(Lossy((text.len() <= MAX_BYTES).then(|| text.to_owned())))
             }
         }
         deserializer.deserialize_bytes(Bytes)
@@ -603,7 +614,7 @@ pub enum Stuck {
 }
 
 /// What a render came to. No URL in it has credentials.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Outcome {
     Page {
         /// `None` for a document that no response made, such as `about:blank`.
@@ -846,6 +857,22 @@ impl Render {
     /// Once there is one, the render is over and the browser can be stopped.
     pub fn outcome(&self) -> Option<&Outcome> {
         self.outcome.as_ref()
+    }
+
+    /// The browser's messages have ended, or no more can be sent to it. A refusal
+    /// already answered to the pending navigation is still the outcome; a page kept
+    /// from before is not, as after any other failure of the browser.
+    pub fn closed(&mut self) {
+        if self.outcome.is_none() {
+            self.conclude(Outcome::Broken);
+        }
+    }
+
+    /// The browser sent a message over the cap. The stream cannot be read further.
+    pub fn too_long(&mut self) {
+        if self.outcome.is_none() {
+            self.conclude(Outcome::TooLarge);
+        }
     }
 
     /// Takes one message from the browser, without its NUL. `now` is the time since
@@ -1486,7 +1513,7 @@ fn content(message: &[u8]) -> Option<Content> {
     }
     match evaluated.result.value? {
         Serialized {
-            html: Some(Lossy(html)),
+            html: Some(Lossy(Some(html))),
             ..
         } if html.len() <= MAX_BYTES => Some(Content::Html(html)),
         Serialized {

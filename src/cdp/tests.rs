@@ -78,8 +78,33 @@ fn a_message_over_the_cap_fails_as_soon_as_it_passes_it() {
 }
 
 #[test]
-fn a_message_may_be_twice_the_page_limit_and_a_little_more() {
-    assert_eq!(MAX_MESSAGE_BYTES, 2 * MAX_BYTES + 64 * 1024);
+fn a_message_may_hold_a_full_page_that_is_not_ascii() {
+    assert_eq!(MAX_MESSAGE_BYTES, 3 * MAX_BYTES + 64 * 1024);
+    // Chromium writes each UTF-16 unit outside ASCII as `\uXXXX`. That is most per
+    // byte of page for a character of two bytes, or of four, which is two units.
+    for character in ['\u{436}', '\u{1f600}'] {
+        let wire = 6 * character.len_utf16();
+        let page = MAX_BYTES / character.len_utf8() * wire;
+        assert!(page + 64 * 1024 <= MAX_MESSAGE_BYTES, "{character}");
+    }
+    // The queue does not grow with the cap: a longer message enters it only alone.
+    assert_eq!(QUEUE_BYTES, 2 * MAX_BYTES + 64 * 1024);
+}
+
+#[test]
+fn a_string_over_the_page_limit_is_not_copied() {
+    // Each lone surrogate would become three replacement characters.
+    let read = |length: usize| {
+        let mut json = vec![b'a'; length + 2];
+        (json[0], json[length + 1]) = (b'"', b'"');
+        serde_json::from_slice::<Lossy>(&json).unwrap().0
+    };
+    assert_eq!(read(MAX_BYTES).map(|text| text.len()), Some(MAX_BYTES));
+    assert!(read(MAX_BYTES + 1).is_none());
+    // Without its second half, a pair is three bytes before it is replaced.
+    let surrogates = format!("\"{}\"", "\\ud800".repeat(MAX_BYTES / 3 + 1));
+    let read = serde_json::from_slice::<Lossy>(surrogates.as_bytes()).unwrap();
+    assert!(read.0.is_none());
 }
 
 // ------------------------------------------------------------------------ queue

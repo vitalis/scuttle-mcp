@@ -9,13 +9,17 @@
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     ffi::OsString,
-    io::{BufRead, Read, Write},
-    os::unix::process::{CommandExt, parent_id},
+    io::{BufRead, BufReader, PipeReader, PipeWriter, Read, Write},
+    os::{
+        fd::AsRawFd,
+        unix::process::{CommandExt, parent_id},
+    },
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     sync::{
         Mutex, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{self, TrySendError},
     },
     thread,
     time::{Duration, Instant},
@@ -27,7 +31,11 @@ use tokio::{
 };
 
 use crate::{
-    MAX_BYTES, MAX_LINK_BYTES, html, render_pdf_page,
+    MAX_BYTES, MAX_LINK_BYTES,
+    cdp::{self, Empty, Outcome, ReadError, Render, Stuck},
+    html,
+    proxy::Refused,
+    render_pdf_page,
     sweep::{self, Run},
     window::{Span, Window},
 };
@@ -127,11 +135,12 @@ pub fn html_input(page_url: &str, mut page: Vec<u8>) -> Vec<u8> {
     page
 }
 
-/// Reads the first line that `html_input` wrote.
-fn read_page_url(input: &mut impl BufRead) -> Option<String> {
+/// Reads a line of at most `limit` bytes, without its newline. `None` if the input
+/// ends or the limit is passed first.
+fn read_line(input: &mut impl BufRead, limit: usize) -> Option<String> {
     let mut line = Vec::new();
     input
-        .take(MAX_LINK_BYTES as u64 + 1)
+        .take(limit as u64 + 1)
         .read_until(b'\n', &mut line)
         .ok()?;
     if line.pop() != Some(b'\n') {
@@ -309,33 +318,201 @@ pub async fn run_browser(
     time: Duration,
     held: impl Send + 'static,
 ) -> Result<Vec<u8>, String> {
-    let mut command = tokio::process::Command::new(server);
-    command
-        .arg(ARG)
-        .args(["browser".to_string(), time.as_millis().to_string()])
-        .arg(browser)
-        .args(arguments)
-        // The supervisor treats this pipe closing as the order to clean up, so it is
-        // never killed directly.
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        // Carries cleanup warnings; the browser's own stderr is discarded.
-        .stderr(Stdio::inherit())
-        .process_group(0);
-    let mut supervisor = spawn_alone(&mut command).map_err(|_| "Could not start the browser")?;
-    let lifeline = supervisor.stdin.take();
-    let stdout = supervisor
-        .stdout
-        .take()
-        .ok_or("Browser output unavailable")?;
-    let finished = tokio::spawn(async move {
-        let status = supervisor.wait().await;
-        drop(held);
-        status
-    });
-    let result = tokio::time::timeout(time + GRACE, browser_output(stdout, finished)).await;
-    drop(lifeline);
-    Ok(result.map_err(|_| "The browser took too long")??)
+    let supervisor = Supervisor {
+        mode: Mode::Dump,
+        input: Vec::new(),
+        output_limit: MAX_BYTES,
+    };
+    supervisor.run(server, browser, arguments, time, held).await
+}
+
+/// As `run_browser`, but the supervisor drives the browser over the DevTools pipe to
+/// render `url`, and returns what that came to. `url` goes to the supervisor on its
+/// standard input and from there over the pipe, so no process list shows it.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the server switches to it next")
+)]
+pub async fn run_devtools(
+    server: &Path,
+    browser: &str,
+    arguments: &[&str],
+    url: &str,
+    time: Duration,
+    held: impl Send + 'static,
+) -> Result<Outcome, String> {
+    if url.len() > MAX_URL_BYTES || url.contains('\n') {
+        return Err("The URL cannot be rendered".into());
+    }
+    let supervisor = Supervisor {
+        mode: Mode::DevTools,
+        input: format!("{url}\n").into_bytes(),
+        output_limit: MAX_FRAME_BYTES,
+    };
+    let frame = supervisor
+        .run(server, browser, arguments, time, held)
+        .await?;
+    decode(&frame).ok_or_else(|| "The browser failed".into())
+}
+
+/// How the supervisor gets the page from its browser.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    /// The browser prints it.
+    Dump,
+    /// The supervisor asks for it over the DevTools pipe.
+    DevTools,
+}
+
+/// One supervisor child, as the server runs it.
+struct Supervisor {
+    mode: Mode,
+    /// Written to its standard input, which then stays open.
+    input: Vec<u8>,
+    output_limit: usize,
+}
+
+impl Supervisor {
+    async fn run(
+        self,
+        server: &Path,
+        browser: &str,
+        arguments: &[&str],
+        time: Duration,
+        held: impl Send + 'static,
+    ) -> Result<Vec<u8>, String> {
+        let kind = match self.mode {
+            Mode::Dump => "browser",
+            Mode::DevTools => "devtools",
+        };
+        let mut command = tokio::process::Command::new(server);
+        command
+            .arg(ARG)
+            .args([kind.to_string(), time.as_millis().to_string()])
+            .arg(browser)
+            .args(arguments)
+            // The supervisor treats this pipe closing as the order to clean up, so it
+            // is never killed directly.
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            // Carries cleanup warnings; the browser's own stderr is discarded.
+            .stderr(Stdio::inherit())
+            .process_group(0);
+        let mut supervisor =
+            spawn_alone(&mut command).map_err(|_| "Could not start the browser")?;
+        let mut lifeline = supervisor.stdin.take();
+        let stdout = supervisor
+            .stdout
+            .take()
+            .ok_or("Browser output unavailable")?;
+        let finished = tokio::spawn(async move {
+            let status = supervisor.wait().await;
+            drop(held);
+            status
+        });
+        let exchange = async {
+            if let Some(pipe) = &mut lifeline {
+                // A supervisor that ends early closes the pipe; its status says why.
+                let _ = pipe.write_all(&self.input).await;
+            }
+            browser_output(stdout, finished, self.output_limit).await
+        };
+        let result = tokio::time::timeout(time + GRACE, exchange).await;
+        drop(lifeline);
+        Ok(result.map_err(|_| "The browser took too long")??)
+    }
+}
+
+// The result frame, which a supervisor in DevTools mode writes once its browser is
+// gone. A page is `+<status, or -> <settled|unsettled> <URL bytes> <HTML bytes>\n`
+// followed by the URL and the HTML; anything else is
+// `-<code> <detail bytes>\n<detail>`. The lengths show a frame that was cut short.
+
+/// Chromium's limit on a URL.
+const MAX_URL_BYTES: usize = 2 * 1024 * 1024;
+const MAX_FRAME_BYTES: usize = MAX_BYTES + MAX_URL_BYTES + 128;
+
+const STUCK: [(Stuck, &str); 3] = [
+    (Stuck::Navigating, "navigating"),
+    (Stuck::Dialogs, "dialogs"),
+    (Stuck::Unresponsive, "unresponsive"),
+];
+
+pub(crate) fn encode(outcome: &Outcome) -> Vec<u8> {
+    let failure = |code: &str, detail: &str| format!("-{code} {}\n{detail}", detail.len());
+    match outcome {
+        Outcome::Page {
+            status,
+            url,
+            html,
+            settled,
+        } => {
+            let status = status.map_or("-".into(), |status| status.to_string());
+            let settled = if *settled { "settled" } else { "unsettled" };
+            let (url_bytes, html_bytes) = (url.len(), html.len());
+            format!("+{status} {settled} {url_bytes} {html_bytes}\n{url}{html}")
+        }
+        Outcome::Refused(refused) => failure(&format!("refused:{}", refused.name()), ""),
+        Outcome::Tunnel(authority) => failure("tunnel", authority),
+        Outcome::Net(error) => failure("net", error.as_deref().unwrap_or("")),
+        Outcome::Download => failure("download", ""),
+        Outcome::TooLarge => failure("size", ""),
+        Outcome::TimedOut => failure("timeout", ""),
+        Outcome::Stuck(stuck) => {
+            let reason = STUCK.iter().find(|(kind, _)| kind == stuck);
+            failure("stuck", reason.map_or("", |(_, name)| name))
+        }
+        Outcome::Broken => failure("broken", ""),
+    }
+    .into_bytes()
+}
+
+/// Reads what `encode` writes. `None` for anything else, such as a frame cut short.
+pub(crate) fn decode(frame: &[u8]) -> Option<Outcome> {
+    let frame = std::str::from_utf8(frame).ok()?;
+    let (header, body) = frame.split_once('\n')?;
+    // A refusal's name has spaces, so the length is the last word.
+    let (words, length) = header.rsplit_once(' ')?;
+    let length: usize = length.parse().ok()?;
+    if let Some(words) = words.strip_prefix('+') {
+        // For a page the last length is the HTML's, with the URL's before it.
+        let (words, url_length) = words.rsplit_once(' ')?;
+        let url_length: usize = url_length.parse().ok()?;
+        let (status, settled) = words.split_once(' ')?;
+        if url_length.checked_add(length) != Some(body.len()) {
+            return None;
+        }
+        return Some(Outcome::Page {
+            status: match status {
+                "-" => None,
+                status => Some(status.parse().ok()?),
+            },
+            url: body.get(..url_length)?.into(),
+            html: body.get(url_length..)?.into(),
+            settled: match settled {
+                "settled" => true,
+                "unsettled" => false,
+                _ => return None,
+            },
+        });
+    }
+    let code = words.strip_prefix('-')?;
+    if body.len() != length {
+        return None;
+    }
+    if let Some(name) = code.strip_prefix("refused:") {
+        return Refused::from_name(name).map(Outcome::Refused);
+    }
+    Some(match code {
+        "tunnel" => Outcome::Tunnel(body.into()),
+        "net" => Outcome::Net((!body.is_empty()).then(|| body.into())),
+        "download" => Outcome::Download,
+        "size" => Outcome::TooLarge,
+        "timeout" => Outcome::TimedOut,
+        "stuck" => Outcome::Stuck(STUCK.iter().find(|(_, name)| *name == body)?.0),
+        "broken" => Outcome::Broken,
+        _ => return None,
+    })
 }
 
 /// Collects output until it ends, or until shortly after the supervisor has exited: a
@@ -343,6 +520,7 @@ pub async fn run_browser(
 async fn browser_output(
     mut stdout: tokio::process::ChildStdout,
     mut finished: JoinHandle<std::io::Result<ExitStatus>>,
+    limit: usize,
 ) -> Result<Vec<u8>, &'static str> {
     let mut output = Vec::new();
     let mut chunk = [0; 16 * 1024];
@@ -355,7 +533,7 @@ async fn browser_output(
                 let read = read.map_err(|_| "Could not read the browser output")?;
                 open = read > 0;
                 output.extend_from_slice(&chunk[..read]);
-                if output.len() > MAX_BYTES {
+                if output.len() > limit {
                     return Err("Browser output exceeds the size limit");
                 }
             }
@@ -388,6 +566,7 @@ pub fn child_main(arguments: Vec<String>) -> ! {
     let code = match arguments.next().as_deref() {
         Some("job") => job_child(arguments),
         Some("browser") => browser_supervisor(arguments, std::env::current_exe),
+        Some("devtools") => supervise(Mode::DevTools, arguments, std::env::current_exe),
         Some("guard") => cleanup_guard(arguments),
         _ => None,
     };
@@ -426,7 +605,7 @@ fn job_child(mut arguments: impl Iterator<Item = String>) -> Option<i32> {
     ALLOCATION_LIMIT.store(memory, Ordering::Relaxed);
     let mut stdin = std::io::stdin().lock();
     let page_url = match job {
-        Job::Html(_) => read_page_url(&mut stdin)?,
+        Job::Html(_) => read_line(&mut stdin, MAX_LINK_BYTES)?,
         Job::RenderedHtml(_) | Job::PdfText(_) | Job::PdfPage(_) => String::new(),
     };
     let mut input = Vec::new();
@@ -461,6 +640,22 @@ fn on_stop_signals(handler: libc::sighandler_t) {
 /// `guard_program` names the program to run as the cleanup guard: this server itself.
 /// It is asked once the browser has started.
 pub(crate) fn browser_supervisor(
+    arguments: impl Iterator<Item = String>,
+    guard_program: impl FnOnce() -> std::io::Result<PathBuf>,
+) -> Option<i32> {
+    supervise(Mode::Dump, arguments, guard_program)
+}
+
+/// Why the supervisor stopped watching its browser.
+enum End {
+    TimedOut,
+    /// The browser exited, a stop was asked for, or the render came to an outcome,
+    /// which only DevTools mode has.
+    Over(Option<Outcome>),
+}
+
+fn supervise(
+    mode: Mode,
     mut arguments: impl Iterator<Item = String>,
     guard_program: impl FnOnce() -> std::io::Result<PathBuf>,
 ) -> Option<i32> {
@@ -468,7 +663,15 @@ pub(crate) fn browser_supervisor(
     let browser = arguments.next()?;
     // Installed first, so a signal can never skip the cleanup below.
     on_stop_signals(request_stop as extern "C" fn(libc::c_int) as libc::sighandler_t);
-    thread::spawn(|| {
+    let (url_sender, url_receiver) = mpsc::channel();
+    thread::spawn(move || {
+        if mode == Mode::DevTools {
+            // The URL is the first line. Without all of it there is nothing to do.
+            match read_line(&mut std::io::stdin().lock(), MAX_URL_BYTES) {
+                Some(url) => drop(url_sender.send(url)),
+                None => STOP_REQUESTED.store(true, Ordering::SeqCst),
+            }
+        }
         // Returns when the server closes the pipe or dies.
         let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
         STOP_REQUESTED.store(true, Ordering::SeqCst);
@@ -479,15 +682,22 @@ pub(crate) fn browser_supervisor(
     // The browser holds the run directory's lock through its standard input, which is
     // an empty file.
     let child = run.browser_stdin().and_then(|stdin| {
-        Command::new(browser)
+        let mut command = Command::new(browser);
+        command
             .arg(profile_argument(&run.profile()))
             .args(arguments)
             .stdin(stdin)
             .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
+            .process_group(0);
+        let pipes = match mode {
+            Mode::Dump => None,
+            Mode::DevTools => Some(devtools_pipes(&mut command)?),
+        };
+        // Returning drops the command, and with it this process's copies of the
+        // browser's ends, before anything else starts.
+        command.spawn().map(|child| (child, pipes))
     });
-    let Ok(mut child) = child else {
+    let Ok((mut child, pipes)) = child else {
         remove_run(&run.directory);
         return Some(NOT_STARTED);
     };
@@ -499,13 +709,9 @@ pub(crate) fn browser_supervisor(
         return Some(NOT_STARTED);
     };
     let deadline = Instant::now() + time;
-    let timed_out = loop {
-        match has_exited(child.id()) {
-            Ok(false) if STOP_REQUESTED.load(Ordering::SeqCst) => break false,
-            Ok(false) if Instant::now() >= deadline => break true,
-            Ok(false) => thread::sleep(Duration::from_millis(50)),
-            Ok(true) | Err(_) => break false,
-        }
+    let end = match pipes {
+        None => watch(child.id(), deadline),
+        Some(pipes) => control(child.id(), &url_receiver, pipes, deadline),
     };
     // The browser is not reaped yet, so its process group id cannot have been reused.
     stop_browser(child.id(), &run.directory);
@@ -515,11 +721,201 @@ pub(crate) fn browser_supervisor(
         let _ = pipe.write_all(b"done");
     }
     let _ = guard.wait();
-    Some(match status {
-        _ if timed_out => TIMED_OUT,
-        Ok(status) => i32::from(!status.success()),
-        Err(_) => 1,
+    Some(match (end, status) {
+        (End::TimedOut, _) => TIMED_OUT,
+        (_, Err(_)) => 1,
+        (End::Over(_), Ok(status)) if mode == Mode::Dump => i32::from(!status.success()),
+        // Written only now, so that a reader that stalls cannot delay the cleanup.
+        // How the browser ended says nothing: this process has just killed it.
+        (End::Over(Some(outcome)), Ok(_)) => {
+            let mut stdout = std::io::stdout();
+            let written = stdout.write_all(&encode(&outcome));
+            i32::from(written.and_then(|()| stdout.flush()).is_err())
+        }
+        (End::Over(None), Ok(_)) => 1,
     })
+}
+
+/// How often the supervisor looks for a stop, its deadline and the browser's exit.
+const POLL: Duration = Duration::from_millis(50);
+/// How many commands may await writing. A browser that is this far behind has stopped
+/// reading.
+const MAX_UNWRITTEN: usize = 256;
+
+/// Waits for a browser that works by itself.
+fn watch(browser: u32, deadline: Instant) -> End {
+    loop {
+        match has_exited(browser) {
+            Ok(false) if STOP_REQUESTED.load(Ordering::SeqCst) => return End::Over(None),
+            Ok(false) if Instant::now() >= deadline => return End::TimedOut,
+            Ok(false) => thread::sleep(POLL),
+            Ok(true) | Err(_) => return End::Over(None),
+        }
+    }
+}
+
+/// The supervisor's ends of the DevTools pipes.
+type Pipes = (PipeWriter, PipeReader);
+
+/// Gives the browser the pipes it reads commands from, on descriptor 3, and writes
+/// messages to, on descriptor 4. Its standard output goes nowhere, so only the
+/// supervisor can write the result. `command` owns the browser's ends.
+fn devtools_pipes(command: &mut Command) -> std::io::Result<Pipes> {
+    // Both ends of each are close-on-exec.
+    let (commands_in, commands_out) = std::io::pipe()?;
+    let (messages_in, messages_out) = std::io::pipe()?;
+    command
+        .args(["--remote-debugging-pipe", "about:blank"])
+        .stdout(Stdio::null());
+    let place = move || {
+        let ends = [commands_in.as_raw_fd(), messages_out.as_raw_fd()];
+        let mut above = [0; 2];
+        // Either end may be at 3 or 4 already, so both are first copied above them.
+        // The copies close on exec.
+        for (copy, end) in above.iter_mut().zip(ends) {
+            // SAFETY: `fcntl` is async-signal-safe, and `end` is open: the closure
+            // owns its pipe.
+            *copy = unsafe { libc::fcntl(end, libc::F_DUPFD_CLOEXEC, 5) };
+            if *copy < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        for (copy, target) in above.into_iter().zip([3, 4]) {
+            // SAFETY: `dup2` is async-signal-safe. In the new process nothing else
+            // needs what is at 3 or 4: the standard library's own descriptors were
+            // opened after these pipes, which leave neither number free.
+            if unsafe { libc::dup2(copy, target) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    };
+    // SAFETY: between `fork` and `exec` the closure only makes the calls above, and
+    // neither allocates nor takes a lock.
+    unsafe { command.pre_exec(place) };
+    Ok((commands_out, messages_in))
+}
+
+/// Renders over the pipes. Reading and writing each have a thread, because either can
+/// block for as long as the browser likes, and this one has to keep watching.
+fn control(browser: u32, url: &mpsc::Receiver<String>, pipes: Pipes, deadline: Instant) -> End {
+    let url = loop {
+        if STOP_REQUESTED.load(Ordering::SeqCst) {
+            return End::Over(None);
+        }
+        if Instant::now() >= deadline {
+            return End::TimedOut;
+        }
+        if let Ok(url) = url.recv_timeout(POLL) {
+            break url;
+        }
+    };
+    let (mut to_browser, from_browser) = pipes;
+    let (commands, unwritten) = mpsc::sync_channel::<Vec<u8>>(MAX_UNWRITTEN);
+    thread::spawn(move || {
+        for command in unwritten {
+            // Fails once the browser is gone, as reading then does too.
+            if to_browser.write_all(&command).is_err() {
+                break;
+            }
+        }
+    });
+    let (sender, messages) = cdp::queue(cdp::QUEUE_BYTES);
+    let (failed, failure) = mpsc::channel();
+    thread::spawn(move || {
+        let mut reader = BufReader::with_capacity(64 * 1024, from_browser);
+        loop {
+            match cdp::read_message(&mut reader, cdp::MAX_MESSAGE_BYTES) {
+                Ok(Some(message)) => {
+                    if !sender.send(message) {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                // Sent before `sender` is dropped, so it is there once the queue ends.
+                Err(error) => break drop(failed.send(error)),
+            }
+        }
+    });
+    let started = Instant::now();
+    let mut exited: Option<Instant> = None;
+    let mut render = Render::new(url);
+    loop {
+        if STOP_REQUESTED.load(Ordering::SeqCst) {
+            return End::Over(None);
+        }
+        if Instant::now() >= deadline {
+            return End::TimedOut;
+        }
+        for command in render.take_output() {
+            if let Err(TrySendError::Full(_)) = commands.try_send(command) {
+                render.closed();
+            }
+        }
+        if let Some(outcome) = render.outcome() {
+            return End::Over(Some(outcome.clone()));
+        }
+        if exited.is_none() && !matches!(has_exited(browser), Ok(false)) {
+            exited = Some(Instant::now());
+        }
+        // What an exited browser wrote is still read, but a process that left its
+        // group can hold the pipe open indefinitely.
+        let drained = exited.is_some_and(|at| at.elapsed() >= DRAIN);
+        if drained || !turn(&messages, POLL, || started.elapsed(), &mut render) {
+            match failure.try_recv() {
+                Ok(ReadError::TooLong) => render.too_long(),
+                _ => render.closed(),
+            }
+        }
+    }
+}
+
+/// What the controller drives: `cdp::Render`, or a stand-in in tests.
+pub(crate) trait Machine {
+    fn receive(&mut self, now: Duration, message: &[u8]);
+    fn tick(&mut self, now: Duration);
+}
+
+impl Machine for Render {
+    fn receive(&mut self, now: Duration, message: &[u8]) {
+        Render::receive(self, now, message);
+    }
+
+    fn tick(&mut self, now: Duration) {
+        Render::tick(self, now);
+    }
+}
+
+/// Waits up to `wait` for a message, hands over all that are then queued, and ticks.
+/// `false` means that no more will come.
+///
+/// The time is read before the queue is counted, so a time limit is judged only after
+/// everything that had arrived by then. Messages that arrive later are left for the
+/// next turn, so a flood cannot put off the tick.
+pub(crate) fn turn(
+    messages: &cdp::Receiver,
+    wait: Duration,
+    clock: impl Fn() -> Duration,
+    machine: &mut impl Machine,
+) -> bool {
+    let first = match messages.recv_timeout(wait) {
+        Ok(message) => Some(message),
+        Err(Empty::TimedOut) => None,
+        Err(Empty::Closed) => return false,
+    };
+    let now = clock();
+    let waiting = messages.len();
+    if let Some(message) = first {
+        machine.receive(now, &message);
+    }
+    for _ in 0..waiting {
+        let Ok(message) = messages.recv_timeout(Duration::ZERO) else {
+            break;
+        };
+        machine.receive(now, &message);
+    }
+    machine.tick(now);
+    true
 }
 
 /// Built without converting the path to text, which could change it.

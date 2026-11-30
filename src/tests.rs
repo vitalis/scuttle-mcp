@@ -6,6 +6,7 @@ mod environment;
 mod process;
 
 mod conversion;
+mod devtools;
 mod failures;
 mod isolated;
 mod paging;
