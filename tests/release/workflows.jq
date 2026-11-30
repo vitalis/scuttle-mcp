@@ -16,6 +16,37 @@ def action: .uses // "" | split("@")[0];
 def privileged:
   (.environment != null)
   or ((.permissions // {}) | if type == "object" then any(.[]; . == "write") else true end);
+# The terms that an `if` joins with `&&` outside all parentheses, or none if it cannot be
+# read for certain: with `${{`, a quoted string of more than letters, digits and `_./-`, an
+# unpaired quote or parenthesis, or an `||` outside all parentheses. So no parenthesis or
+# operator is ever part of a string, and nothing inside parentheses is a term.
+def required_terms:
+  if contains("${{")
+    or any(scan("'[^']*'"); test("^'[A-Za-z0-9_./-]*'$") | not)
+    or (gsub("'[^']*'"; "") | contains("'"))
+  then []
+  else until(test("\\([^()]*\\)") | not; gsub("\\([^()]*\\)"; "@"))
+    | if test("[()]|\\|\\|") then [] else split(" && ") end
+  end;
+# Whether the release job $id, other than `test`, can run only after `test` passed.
+# Without a status function in its `if`, GitHub skips a job unless what it needs
+# succeeded, so one gated need is enough. With one, such as `!cancelled()`, the job can run
+# after a failure: a term of its `if` must then require the result of a gated need.
+def gated($jobs; $id):
+  def go($id; $seen):
+    $id == "test"
+    or (($seen | index($id) | not)
+      and (($jobs[$id].if // "" | squeeze) as $if
+        | ($jobs[$id].needs | list) as $needed
+        | if $if | test("(success|failure|always|cancelled) ?\\("; "i") | not
+          then any($needed[]; go(.; $seen + [$id]))
+          else ($if | required_terms) as $terms
+            | any($needed[];
+                . as $need
+                | any($terms[]; . == "needs.\($need).result == 'success'")
+                  and go($need; $seen + [$id]))
+          end));
+  go($id; []);
 
 "github.event_name != 'pull_request' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')"
   as $tag_only
@@ -35,9 +66,9 @@ def privileged:
     "publish-registry": {contents: "read", "id-token": "write"}
   } as $permissions
 | {
-    test: [], plan: [], build: ["plan", "test"], assemble: ["build", "plan"],
+    test: [], plan: [], build: ["plan"], assemble: ["build", "plan"],
     "installer-e2e": ["assemble", "plan"],
-    draft: ["assemble", "installer-e2e", "plan"],
+    draft: ["assemble", "installer-e2e", "plan", "test"],
     approve: ["draft"],
     attest: ["approve", "plan"],
     "publish-release": ["approve", "attest", "plan"],
@@ -63,6 +94,9 @@ def privileged:
   as $test_actions
 | ["approve", "attest", "draft", "publish-crate", "publish-registry", "publish-release",
    "test", "verify-crate"] as $pinned
+# The jobs that may run before, or without, `test` passing. They can't write or sign. Any
+# other job, a new one included, waits for it.
+| ["assemble", "build", "installer-e2e", "plan", "test"] as $before_tests
 # The runner of every job. The called tests have none of their own here.
 | {
     test: null, plan: "ubuntu-24.04", build: "${{ matrix.runner }}",
@@ -120,6 +154,15 @@ def privileged:
 
     (if ($release.jobs | map_values(.needs | list | sort)) != $needs
      then "needs-chain" else empty end),
+
+    # Nothing that can write, sign or make a draft runs unless the tests passed. This
+    # holds apart from the lists of needs and conditions above.
+    (if any(jobs($release);
+          if .id as $id | any($before_tests[]; . == $id)
+          then privileged
+          else gated($release.jobs; .id) | not
+          end)
+     then "tests-gate-publishing" else empty end),
 
     (if $release.jobs.approve.environment != "release"
         or $release.jobs["publish-crate"].environment != "release"

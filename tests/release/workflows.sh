@@ -76,7 +76,44 @@ mutated needs-chain '.release.jobs.attest.needs = ["plan", "draft"]'
 mutated needs-chain '.release.jobs["publish-release"].needs = ["plan", "attest"]'
 mutated needs-chain '.release.jobs["publish-crate"].needs -= ["verify-crate"]'
 mutated needs-chain '.release.jobs["publish-registry"].needs -= ["approve"]'
-mutated needs-chain '.release.jobs.build.needs = ["plan"]'
+mutated needs-chain '.release.jobs.build.needs = ["plan", "test"]'
+mutated needs-chain '.release.jobs.draft.needs -= ["test"]'
+# `build` runs beside `test`, so `draft` waits for it itself. The pinned copy changes too:
+# the rule does not lean on it.
+mutated tests-gate-publishing \
+  '.release.jobs.draft.needs -= ["test"] | .pinned.jobs.draft.needs -= ["test"]'
+# A later job cut loose from the chain, and one that runs after a failure.
+for job in draft approve attest publish-release verify-crate publish-crate publish-registry; do
+  mutated tests-gate-publishing ".release.jobs[\"$job\"].needs = [\"plan\"]"
+done
+for job in draft approve attest publish-release verify-crate publish-crate; do
+  for status in '!cancelled()' 'always()' 'failure()' 'Always ()'; do
+    mutated tests-gate-publishing ".release.jobs[\"$job\"].if |= \"$status && \" + ."
+  done
+done
+mutated tests-gate-publishing \
+  '.release.jobs["publish-registry"].if |= gsub("&& needs[.](approve|publish-release)[.]result == .success. "; "")'
+mutated tests-gate-publishing '.release.jobs["publish-registry"].if += " || vars.FORCE == '\''true'\''"'
+# A required result inside parentheses, here as one side of an `||`, requires nothing.
+mutated tests-gate-publishing \
+  '.release.jobs.draft.if = "!cancelled() && (needs.test.result == '\''success'\'' || true)"'
+# Conditions that only look as if they require the result: the term is inside
+# parentheses, or the text cannot be read for certain.
+while IFS= read -r condition; do
+  mutated tests-gate-publishing ".release.jobs.draft.if = $(printf '%s' "$condition" | jq -Rs .)"
+done <<'CONDITIONS'
+!cancelled() && (true || true && needs.test.result == 'success' && true)
+!cancelled() && !(false && needs.test.result == 'success' && false)
+${{ !cancelled() }} && needs.test.result == 'success' && true
+!cancelled() && needs.test.result == 'success' && vars.A != '(' || vars.B != ')'
+!cancelled() && needs.test.result == 'success' && (true
+!cancelled() && needs.test.result == 'success' && vars.A != 'x
+success() || true
+CONDITIONS
+mutated tests-gate-publishing '.release.jobs.extra = {permissions: {contents: "read"}}'
+# A job that may run before the tests pass cannot write or sign.
+mutated tests-gate-publishing '.release.jobs.test.permissions.contents = "write"'
+mutated tests-gate-publishing '.release.jobs.build.permissions.contents = "write"'
 mutated gate-environment 'del(.release.jobs.approve.environment)'
 mutated gate-environment '.release.jobs.approve.environment = "staging"'
 mutated gate-environment 'del(.release.jobs["publish-crate"].environment)'
@@ -183,6 +220,9 @@ yaml_mutated pinned-jobs release draft '' end \
 yaml_mutated pinned-jobs release draft 'run: sh scripts/release/sync-draft.sh' replace \
   '        run: sh scripts/release/sync-draft.sh "$GITHUB_REF_NAME" "$RUNNER_TEMP/bundle" CHANGELOG.md && gh release edit "$GITHUB_REF_NAME" --draft=false'
 }
+
+yaml_mutated tests-gate-publishing release draft 'needs: [plan, test, assemble, installer-e2e]' \
+  replace '    needs: [plan, assemble, installer-e2e]'
 
 # The approval check cannot be switched off from beside it.
 yaml_mutated pinned-jobs release approve 'run: sh scripts/release/check-approval.sh' after \

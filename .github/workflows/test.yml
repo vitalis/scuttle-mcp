@@ -116,6 +116,8 @@ jobs:
             start
           fi
 
+      # The server as it ships, without dev-dependencies. Their features reach every other
+      # compile here, so only this step fails if the server needs one of them.
       - run: cargo build --release --locked
 
       # Unfiltered, so that Cargo also builds the server that the unit tests start.

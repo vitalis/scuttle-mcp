@@ -2,7 +2,9 @@
 
 For the maintainer. A release is a `vX.Y.Z` tag on `main`. [release.yml](../.github/workflows/release.yml) runs these jobs:
 
-`test`, `plan` → `build` → `assemble` → `installer-e2e` → `draft` → **`approve`** → `attest` → `publish-release` → `verify-crate` → `publish-crate` → `publish-registry`
+`plan` → `build` → `assemble` → `installer-e2e` → `draft` → **`approve`** → `attest` → `publish-release` → `verify-crate` → `publish-crate` → `publish-registry`
+
+`test` runs alongside the jobs before `draft`. `draft` waits for both `test` and `installer-e2e`, so no draft is made, and no later job runs, unless the tests passed. If `test` fails, the jobs before `draft` can still pass and upload workflow artifacts.
 
 On a pull request, or a dispatch on a branch, it stops after `installer-e2e`. Nothing before `approve` is irreversible, apart from the tag itself: the jobs create only a draft (which can be deleted), workflow artifacts and logs.
 
@@ -50,7 +52,7 @@ The repository must be public, CI green and the planned hardening done. Then sta
 Check that:
 
 - `draft` and every job after it show as skipped;
-- `build` and both `installer-e2e` jobs passed;
+- the `test` jobs, `build` and both `installer-e2e` jobs passed;
 - `release tooling`, among the `test` jobs, passed;
 - the `release-bundle` artifact holds one archive, `scuttle-mcp-installer.sh` and `SHA256SUMS`.
 
@@ -61,7 +63,7 @@ The release scripts' own tests (`mise run test:release-tooling`) run in CI on ma
 `tests/release/workflows.sh` reads `release.yml` and `test.yml`:
 
 - The jobs `test` (the call of `test.yml`), `draft`, `approve`, `attest`, `publish-release`, `verify-crate`, `publish-crate` and `publish-registry` must equal [pinned-jobs.yml](../tests/release/pinned-jobs.yml): every key of the job, and every step in order, with its command, action commit, inputs, shell and conditions. So must the release workflow's top-level `env`. Comments are not compared. **A change to one of these jobs, a Renovate update of an action in them included, fails until `pinned-jobs.yml` has the same change.** Review the two together, as a change to the release.
-- For both files it also checks the rules listed in [workflows.jq](../tests/release/workflows.jq): among them the triggers, permissions, `needs`, tag guards, the default shell, the runner of every job, no secrets passed to a called workflow, no caches in a release, and actions pinned by commit. Each of these checks has a changed copy that it is shown to fail on.
+- For both files it also checks the rules listed in [workflows.jq](../tests/release/workflows.jq): among them the triggers, permissions, `needs`, tag guards, the default shell, the runner of every job, no secrets passed to a called workflow, no caches in a release, and actions pinned by commit. Each of these checks has a changed copy that it is shown to fail on. One rule doesn't rely on the pinned values or the list of `needs`: every job in `release.yml` other than `test`, `plan`, `build`, `assemble` and `installer-e2e` can run only after `test` passed, and none of those five may write or sign.
 
 They can't catch:
 
@@ -184,7 +186,7 @@ A new run on a published tag leaves the release alone. It builds and tests, but 
 | Failed at | State left behind | Recovery |
 |---|---|---|
 | Settings check | Nothing | Fix the setting |
-| `test` to `installer-e2e` | A tag, no release | Passing or settings cause: re-run. Code or workflow cause: fix on `main` and release the next patch version. The old tag stays |
+| `test`, or `plan` to `installer-e2e` | A tag, no release | Passing or settings cause: re-run. Code or workflow cause: fix on `main` and release the next patch version. The old tag stays |
 | `draft` | Maybe an incomplete draft | Re-run: it makes the draft match the bundle. Or delete the draft |
 | Any job reports "more than one release for" the tag | Two or more releases of one tag. Nothing is written by the step that reports it | Find out who made the extra one. Never delete a published release. If `draft` reported it, delete the extra drafts and re-run. If `publish-release` or a later job reported it before publication, delete the drafts and use **Re-run all jobs**: it builds new files, makes a new draft and must pause at `approve` again. A token without push access, as in `plan`, does not see drafts |
 | `approve` fails with "no approval by the owner", "does not now require the owner's review" or "administrators cannot bypass": the run did not pause, the review was skipped, or the environment is not as designed | A draft. On an already published tag, the published release, untouched. Nothing was attested or published by this attempt | Fix the settings until `check-settings.sh` passes. Then "Re-run failed jobs": `approve` runs again and must pause. Delete nothing that is published |

@@ -114,7 +114,7 @@ jobs:
 
   build:
     name: build (${{ matrix.target }})
-    needs: [plan, test]
+    needs: [plan]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     permissions:
@@ -217,10 +217,12 @@ jobs:
         run: sh tests/installer/e2e.sh bundle "$VERSION"
 
   # Everything from here on runs only for a `v*` tag, never for a pull request.
+  # `build` runs beside `test`, so `draft` waits for `test` itself. No later job can run
+  # unless `draft` passed.
 
   draft:
     name: draft release
-    needs: [plan, assemble, installer-e2e]
+    needs: [plan, test, assemble, installer-e2e]
     if: github.event_name != 'pull_request' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
