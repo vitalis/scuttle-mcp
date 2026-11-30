@@ -97,6 +97,7 @@ pub(crate) fn built_server() -> PathBuf {
     let modified = |path: &Path| std::fs::metadata(path).and_then(|file| file.modified());
     let built = modified(&server).expect("run `cargo test`, which builds the server");
     for source in [
+        "src/cdp.rs",
         "src/config.rs",
         "src/html.rs",
         "src/main.rs",

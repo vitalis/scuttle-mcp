@@ -23,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 use window::{DEFAULT_MAX_LENGTH, MAX_LENGTH, Span, Window};
 use worker::{Failure, Job, Limits};
 
+mod cdp;
 mod config;
 mod html;
 mod network;

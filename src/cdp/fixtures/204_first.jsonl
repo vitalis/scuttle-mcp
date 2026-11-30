@@ -1,0 +1,6 @@
+{"dir":">","id":9,"method":"Page.navigate"}
+{"method":"Page.frameStartedNavigating","params":{"frameId":"MAIN","url":"http://public.test:8000/204","loaderId":"ID1","navigationType":"differentDocument"},"sessionId":"SESSION"}
+{"method":"Network.requestWillBeSent","params":{"requestId":"ID1","loaderId":"ID1","type":"Document","frameId":"MAIN","request":{"url":"http://public.test:8000/204"}},"sessionId":"SESSION"}
+{"method":"Network.responseReceived","params":{"requestId":"ID1","loaderId":"ID1","type":"Document","frameId":"MAIN","response":{"url":"http://public.test:8000/204","status":204,"fromServiceWorker":false,"headers":{}}},"sessionId":"SESSION"}
+{"method":"Network.loadingFailed","params":{"requestId":"ID1","type":"Document","errorText":"net::ERR_ABORTED","canceled":true},"sessionId":"SESSION"}
+{"id":9,"result":{"frameId":"MAIN","loaderId":"ID1","errorText":"net::ERR_ABORTED","isDownload":false},"sessionId":"SESSION"}

@@ -1,0 +1,10 @@
+{"dir":">","id":9,"method":"Page.navigate"}
+{"method":"Page.frameStartedNavigating","params":{"frameId":"MAIN","url":"http://public.test:8000/pushstate","loaderId":"ID1","navigationType":"differentDocument"},"sessionId":"SESSION"}
+{"method":"Network.requestWillBeSent","params":{"requestId":"ID1","loaderId":"ID1","type":"Document","frameId":"MAIN","request":{"url":"http://public.test:8000/pushstate"}},"sessionId":"SESSION"}
+{"method":"Network.responseReceived","params":{"requestId":"ID1","loaderId":"ID1","type":"Document","frameId":"MAIN","response":{"url":"http://public.test:8000/pushstate","status":200,"fromServiceWorker":false,"headers":{}}},"sessionId":"SESSION"}
+{"id":9,"result":{"frameId":"MAIN","loaderId":"ID1","isDownload":false},"sessionId":"SESSION"}
+{"method":"Page.frameNavigated","params":{"frame":{"id":"MAIN","loaderId":"ID1","url":"http://public.test:8000/pushstate"}},"sessionId":"SESSION"}
+{"method":"Page.lifecycleEvent","params":{"frameId":"MAIN","loaderId":"ID1","name":"DOMContentLoaded"},"sessionId":"SESSION"}
+{"method":"Page.lifecycleEvent","params":{"frameId":"MAIN","loaderId":"ID1","name":"load"},"sessionId":"SESSION"}
+{"method":"Page.navigatedWithinDocument","params":{"frameId":"MAIN","url":"http://public.test:8000/pushed/a","navigationType":"historyApi"},"sessionId":"SESSION"}
+{"method":"Page.navigatedWithinDocument","params":{"frameId":"MAIN","url":"http://public.test:8000/pushed/a#frag","navigationType":"fragment"},"sessionId":"SESSION"}

@@ -1,0 +1,7 @@
+{"dir":">","id":9,"method":"Page.navigate"}
+{"method":"Page.frameStartedNavigating","params":{"frameId":"MAIN","url":"http://public.test:8000/302?to=https://private.test/x","loaderId":"ID1","navigationType":"differentDocument"},"sessionId":"SESSION"}
+{"method":"Network.requestWillBeSent","params":{"requestId":"ID1","loaderId":"ID1","type":"Document","frameId":"MAIN","request":{"url":"http://public.test:8000/302?to=https://private.test/x"}},"sessionId":"SESSION"}
+{"method":"Network.requestWillBeSent","params":{"requestId":"ID1","loaderId":"ID1","type":"Document","frameId":"MAIN","request":{"url":"https://private.test/x"},"redirectResponse":{"url":"http://public.test:8000/302?to=https://private.test/x","status":302,"fromServiceWorker":false,"headers":{}}},"sessionId":"SESSION"}
+{"method":"Network.loadingFailed","params":{"requestId":"ID1","type":"Document","errorText":"net::ERR_TUNNEL_CONNECTION_FAILED","canceled":false},"sessionId":"SESSION"}
+{"id":9,"result":{"frameId":"MAIN","loaderId":"ID1","errorText":"net::ERR_TUNNEL_CONNECTION_FAILED","isDownload":false},"sessionId":"SESSION"}
+{"method":"Page.frameNavigated","params":{"frame":{"id":"MAIN","loaderId":"ID1","url":"chrome-error://chromewebdata/","unreachableUrl":"https://private.test/x"}},"sessionId":"SESSION"}

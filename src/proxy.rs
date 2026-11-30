@@ -1,6 +1,7 @@
 //! Local filtering proxy for browser rendering.
 
 use std::{
+    collections::HashMap,
     convert::Infallible,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -36,6 +37,11 @@ const MAX_REQUEST_HEADER_BYTES: usize = 64 * 1024;
 const MAX_RESPONSE_HEADER_BYTES: usize = 512 * 1024;
 const MAX_HEADERS: usize = 1000;
 const MAX_ADDRESSES: usize = 8;
+/// The requests one render is to be allowed, as a page that reloads itself makes them
+/// as fast as they are answered. Not applied yet: `--dump-dom` would return the
+/// refusal of a capped page as a page that rendered.
+#[cfg_attr(not(test), expect(dead_code, reason = "needs the render's verdict"))]
+const MAX_REQUESTS: usize = 1000;
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 /// The delay before also trying the next address (RFC 8305 suggests 250 ms).
 const STAGGER: Duration = Duration::from_millis(250);
@@ -120,9 +126,144 @@ fn is_loopback_name(host: &str) -> bool {
         .any(|name| host.eq_ignore_ascii_case(name))
 }
 
+/// Names the kind on every reply the proxy makes itself, and on no other: it is
+/// removed from upstream replies. An `https` server's own headers pass through its
+/// tunnel unread, so there the mark is only as good as the site.
+pub const MARK: &str = "scuttle-refused";
+/// The authorities whose refusals one render remembers.
+const MAX_REFUSED_TUNNELS: usize = 64;
+
+/// Why the proxy answered a request itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Refused {
+    PrivateAddress,
+    BadRequest,
+    CannotFetch,
+    CannotConnect,
+    BadResponse,
+    RequestLimit,
+}
+
+impl Refused {
+    /// The value of `MARK`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Refused::PrivateAddress => "PRIVATE_ADDRESS",
+            Refused::BadRequest => "Bad request",
+            Refused::CannotFetch => "Could not fetch the page",
+            Refused::CannotConnect => "Could not connect",
+            Refused::BadResponse => "Bad response",
+            Refused::RequestLimit => "Request limit",
+        }
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by the DevTools client"))]
+    pub fn from_name(name: &str) -> Option<Self> {
+        [
+            Refused::PrivateAddress,
+            Refused::BadRequest,
+            Refused::CannotFetch,
+            Refused::CannotConnect,
+            Refused::BadResponse,
+            Refused::RequestLimit,
+        ]
+        .into_iter()
+        .find(|refused| refused.name() == name)
+    }
+
+    fn status(self) -> StatusCode {
+        match self {
+            Refused::PrivateAddress => StatusCode::FORBIDDEN,
+            Refused::BadRequest => StatusCode::BAD_REQUEST,
+            Refused::RequestLimit => StatusCode::TOO_MANY_REQUESTS,
+            Refused::CannotFetch | Refused::CannotConnect | Refused::BadResponse => {
+                StatusCode::BAD_GATEWAY
+            }
+        }
+    }
+
+    /// Whether the proxy's own rules refused it, rather than the network failing.
+    fn is_policy(self) -> bool {
+        matches!(
+            self,
+            Refused::PrivateAddress | Refused::BadRequest | Refused::RequestLimit
+        )
+    }
+
+    fn reply(self) -> Reply {
+        let text = match self {
+            Refused::PrivateAddress => PRIVATE_ADDRESS,
+            other => other.name(),
+        };
+        let mut reply = Response::new(body(text));
+        *reply.status_mut() = self.status();
+        let headers = reply.headers_mut();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        headers.insert(MARK, HeaderValue::from_static(self.name()));
+        reply
+    }
+}
+
+/// What one render's proxy has counted and refused. A clone shares the record, so it
+/// can be read while the proxy is held for the browser.
+#[derive(Clone, Default)]
+pub struct Refusals(Arc<Mutex<Record>>);
+
+#[derive(Default)]
+struct Record {
+    requests: usize,
+    blocked: usize,
+    /// The latest refusal of each `CONNECT` host and port. A browser reports a
+    /// refused tunnel only as a failed one, without the reply.
+    tunnels: HashMap<(String, u16), Refused>,
+}
+
+impl Refusals {
+    /// Counts a request, and says whether it is among the first `cap`.
+    fn admit(&self, cap: usize) -> bool {
+        let mut record = lock(&self.0);
+        record.requests = record.requests.saturating_add(1);
+        record.requests <= cap
+    }
+
+    /// `tunnel` is the target of a refused `CONNECT`.
+    fn note(&self, refused: Refused, tunnel: Option<&Url>) {
+        let mut record = lock(&self.0);
+        if refused.is_policy() {
+            record.blocked = record.blocked.saturating_add(1);
+        }
+        let Some(key) = tunnel.and_then(authority) else {
+            return;
+        };
+        // A page chooses these names, so only so many are kept.
+        if record.tunnels.len() < MAX_REFUSED_TUNNELS || record.tunnels.contains_key(&key) {
+            record.tunnels.insert(key, refused);
+        }
+    }
+
+    /// How many requests the proxy's own rules refused.
+    #[cfg_attr(not(test), expect(dead_code, reason = "for the rendered result"))]
+    pub fn blocked_requests(&self) -> usize {
+        lock(&self.0).blocked
+    }
+
+    /// Why a tunnel to the host and port of `url` was last refused, if that is known.
+    #[cfg_attr(not(test), expect(dead_code, reason = "for the rendered result"))]
+    pub fn tunnel(&self, url: &Url) -> Option<Refused> {
+        lock(&self.0).tunnels.get(&authority(url)?).copied()
+    }
+}
+
+fn authority(url: &Url) -> Option<(String, u16)> {
+    Some((url.host_str()?.to_owned(), url.port_or_known_default()?))
+}
+
 /// A running proxy. Dropping it stops the listener and all connections.
 pub struct Proxy {
     pub address: SocketAddr,
+    #[cfg_attr(not(test), expect(dead_code, reason = "for the rendered result"))]
+    pub refusals: Refusals,
     task: JoinHandle<()>,
 }
 
@@ -139,6 +280,8 @@ pub struct Limits {
     pub connections: usize,
     /// How long a client has to send its request header.
     pub header: Duration,
+    /// Requests and `CONNECT`s one render may make; later ones are refused.
+    pub requests: usize,
 }
 
 impl Default for Limits {
@@ -146,6 +289,7 @@ impl Default for Limits {
         Limits {
             connections: 64,
             header: Duration::from_secs(10),
+            requests: usize::MAX,
         }
     }
 }
@@ -181,6 +325,8 @@ async fn start_with<A: Accept>(
     let mut listener = wrap(listener);
     // Made once, so that all of this proxy's connections share them.
     let lookups = pools.render();
+    let refusals = Refusals::default();
+    let record = refusals.clone();
     let task = tokio::spawn(async move {
         let mut connections = JoinSet::new();
         let slots = Arc::new(Semaphore::new(limits.connections));
@@ -191,8 +337,9 @@ async fn start_with<A: Accept>(
                 Ok(stream) => {
                     let guard = guard.clone();
                     let lookups = lookups.clone();
+                    let record = record.clone();
                     connections.spawn(async move {
-                        serve(stream, reach, guard, lookups, limits.header).await;
+                        serve(stream, reach, guard, lookups, record, limits).await;
                         drop(slot);
                     });
                 }
@@ -203,7 +350,11 @@ async fn start_with<A: Accept>(
             while connections.try_join_next().is_some() {}
         }
     });
-    Ok(Proxy { address, task })
+    Ok(Proxy {
+        address,
+        refusals,
+        task,
+    })
 }
 
 /// Chromium switches that send its traffic through the proxy.
@@ -230,6 +381,10 @@ struct Exchange {
     reach: Reach,
     guard: Guard,
     lookups: Slots,
+    /// Shared by all of the render's connections.
+    refusals: Refusals,
+    /// How many requests the render may make.
+    requests: usize,
     /// A `CONNECT` request whose tunnel starts once its reply has been sent.
     tunnel: Mutex<Option<(OnUpgrade, TcpStream)>>,
     /// Drives upstream connections, which stop when this exchange is dropped.
@@ -243,12 +398,15 @@ async fn serve(
     reach: Reach,
     guard: Guard,
     lookups: Slots,
-    header_timeout: Duration,
+    refusals: Refusals,
+    limits: Limits,
 ) {
     let exchange = Arc::new(Exchange {
         reach,
         guard,
         lookups,
+        refusals,
+        requests: limits.requests,
         tunnel: Mutex::new(None),
         upstreams: Mutex::new(JoinSet::new()),
     });
@@ -261,7 +419,7 @@ async fn serve(
     let _ = server::Builder::new()
         .keep_alive(false)
         .timer(TokioTimer::new())
-        .header_read_timeout(header_timeout)
+        .header_read_timeout(limits.header)
         .auto_date_header(false)
         .max_buf_size(MAX_REQUEST_HEADER_BYTES)
         .max_headers(MAX_HEADERS)
@@ -281,7 +439,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Exchange {
-    async fn respond(&self, mut request: Request<Incoming>) -> Reply {
+    async fn respond(&self, request: Request<Incoming>) -> Reply {
+        let admitted = self.refusals.admit(self.requests);
         let tunnel = request.method() == Method::CONNECT;
         // `Url` normalizes the host, so unusual spellings of an address are checked.
         let target = if tunnel {
@@ -289,24 +448,39 @@ impl Exchange {
         } else {
             Url::parse(&request.uri().to_string())
         };
-        let Some(url) = target.ok().filter(|url| tunnel || url.scheme() == "http") else {
-            return refusal(StatusCode::BAD_REQUEST, "Bad request");
+        let target = target.ok().filter(|url| tunnel || url.scheme() == "http");
+        let answer = match &target {
+            _ if !admitted => Err(Refused::RequestLimit),
+            Some(url) => self.answer(request, url, tunnel).await,
+            None => Err(Refused::BadRequest),
         };
+        answer.unwrap_or_else(|refused| {
+            // Recorded before the browser can see the reply.
+            self.refusals
+                .note(refused, target.as_ref().filter(|_| tunnel));
+            refused.reply()
+        })
+    }
+
+    /// Connects to the target, for a tunnel or to forward the request.
+    async fn answer(
+        &self,
+        mut request: Request<Incoming>,
+        url: &Url,
+        tunnel: bool,
+    ) -> Result<Reply, Refused> {
         let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
-            return refusal(StatusCode::BAD_REQUEST, "Bad request");
+            return Err(Refused::BadRequest);
         };
         let found = self.reach.addresses(&self.guard, host, port, &self.lookups);
-        let addresses = match found.await {
-            Ok(addresses) => addresses,
-            Err(Refusal::Private) => return refusal(StatusCode::FORBIDDEN, PRIVATE_ADDRESS),
-            Err(Refusal::Lookup(_)) => {
-                return refusal(StatusCode::BAD_GATEWAY, "Could not fetch the page");
-            }
-        };
+        let addresses = found.await.map_err(|refusal| match refusal {
+            Refusal::Private => Refused::PrivateAddress,
+            Refusal::Lookup(_) => Refused::CannotFetch,
+        })?;
         // Connect only to the addresses just checked.
         let connect = connect_any(&self.guard.network, &addresses);
         let Ok(Ok(upstream)) = tokio::time::timeout(Duration::from_secs(10), connect).await else {
-            return refusal(StatusCode::BAD_GATEWAY, "Could not connect");
+            return Err(Refused::CannotConnect);
         };
         if tunnel {
             *lock(&self.tunnel) = Some((hyper::upgrade::on(&mut request), upstream));
@@ -314,7 +488,7 @@ impl Exchange {
             reply
                 .extensions_mut()
                 .insert(ReasonPhrase::from_static(b"Connection Established"));
-            return reply;
+            return Ok(reply);
         }
         let authority = match url.port() {
             Some(port) => format!("{host}:{port}"),
@@ -322,7 +496,7 @@ impl Exchange {
         };
         self.forward(request, &authority, upstream)
             .await
-            .unwrap_or_else(|| refusal(StatusCode::BAD_GATEWAY, "Bad response"))
+            .ok_or(Refused::BadResponse)
     }
 
     /// Sends a plain HTTP request upstream and returns the response.
@@ -365,6 +539,8 @@ impl Exchange {
             .ok()?;
         let (mut head, incoming) = response.into_parts();
         remove_hop_headers(&mut head.headers);
+        // Only the proxy's own replies carry it.
+        head.headers.remove(MARK);
         head.version = Version::HTTP_11;
         head.headers
             .insert(header::CONNECTION, HeaderValue::from_static("close"));
@@ -404,15 +580,6 @@ fn body(text: &'static str) -> BoxBody<Bytes, hyper::Error> {
     Full::new(Bytes::from_static(text.as_bytes()))
         .map_err(|never| match never {})
         .boxed()
-}
-
-fn refusal(status: StatusCode, message: &'static str) -> Reply {
-    let mut reply = Response::new(body(message));
-    *reply.status_mut() = status;
-    reply
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
-    reply
 }
 
 /// Connects to whichever address answers first, starting one every `STAGGER` so an

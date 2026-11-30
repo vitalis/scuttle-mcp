@@ -1497,6 +1497,7 @@ async fn connections_beyond_the_cap_wait_for_a_free_one() {
     let proxy = limited(Limits {
         connections: 2,
         header: Duration::from_secs(30),
+        ..Limits::default()
     })
     .await;
     let mut idle = Vec::new();
@@ -1694,4 +1695,291 @@ async fn the_block_list_also_binds_loopback_reach() {
             }
         }
     }
+}
+
+/// The head of a reply, in lower case, and its body.
+fn head_and_body(response: &str) -> (String, &str) {
+    let (head, body) = response.split_once("\r\n\r\n").expect(response);
+    (format!("{}\r\n", head.to_ascii_lowercase()), body)
+}
+
+/// A proxy with public reach whose names resolve to `FIRST`, which `upstream` answers.
+async fn public_proxy_to(upstream: u16, limits: Limits) -> Proxy {
+    let network = DialingNetwork::new(&[FIRST], None, upstream);
+    start_with(Reach::Public, open(network), limits, &Pools::new(), |l| l)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn every_reply_the_proxy_makes_itself_is_marked_and_cannot_move_on() {
+    // Nothing can listen on port 0, so that connection is refused.
+    let unreachable = public_proxy_to(0, Limits::default()).await;
+    let (port, _) = scripted_upstream(b"not HTTP at all\r\n\r\n".to_vec(), true);
+    let garbled = public_proxy_to(port, Limits::default()).await;
+    let failing = pooled(
+        open(Arc::new(Unresolving(Some(std::io::ErrorKind::NotFound)))),
+        &Pools::new(),
+    )
+    .await;
+    let spent = limited(Limits {
+        requests: 0,
+        ..Limits::default()
+    })
+    .await;
+    let plain = "GET http://name.test/ HTTP/1.1\r\n\r\n";
+    let private = "GET http://192.168.1.1/ HTTP/1.1\r\n\r\n";
+    for (proxy, request, status, kind, text) in [
+        (&failing, private, 403, "PRIVATE_ADDRESS", PRIVATE_ADDRESS),
+        (&failing, REFUSED, 403, "PRIVATE_ADDRESS", PRIVATE_ADDRESS),
+        (
+            &failing,
+            "GET /local HTTP/1.1\r\n\r\n",
+            400,
+            "Bad request",
+            "Bad request",
+        ),
+        (
+            &failing,
+            "GET https://name.test/ HTTP/1.1\r\n\r\n",
+            400,
+            "Bad request",
+            "Bad request",
+        ),
+        (
+            &failing,
+            plain,
+            502,
+            "Could not fetch the page",
+            "Could not fetch the page",
+        ),
+        (
+            &unreachable,
+            plain,
+            502,
+            "Could not connect",
+            "Could not connect",
+        ),
+        (&garbled, plain, 502, "Bad response", "Bad response"),
+        (&spent, plain, 429, "Request limit", "Request limit"),
+    ] {
+        let response = exchange(proxy, request).await;
+        // As sent: the DevTools client matches the name and value exactly.
+        let sent = format!("\r\nscuttle-refused: {kind}\r\n");
+        assert!(response.contains(&sent), "{request:?}: {response:?}");
+        let (head, body) = head_and_body(&response);
+        let case = format!("{request:?}: {response:?}");
+        assert!(head.starts_with(&format!("http/1.1 {status} ")), "{case}");
+        let mark = format!("\r\nscuttle-refused: {}\r\n", kind.to_ascii_lowercase());
+        assert!(head.contains(&mark), "{case}");
+        assert!(head.contains("\r\ncache-control: no-store\r\n"), "{case}");
+        assert!(head.contains("\r\ncontent-type: text/plain\r\n"), "{case}");
+        assert!(!head.contains("refresh"), "{case}");
+        assert_eq!(body, text, "{case}");
+    }
+}
+
+#[test]
+fn a_mark_names_one_refusal_and_nothing_else_does() {
+    for refused in [
+        Refused::PrivateAddress,
+        Refused::BadRequest,
+        Refused::CannotFetch,
+        Refused::CannotConnect,
+        Refused::BadResponse,
+        Refused::RequestLimit,
+    ] {
+        assert_eq!(Refused::from_name(refused.name()), Some(refused));
+    }
+    for other in [
+        "",
+        "private_address",
+        "Request limit ",
+        "anything a page wrote",
+    ] {
+        assert_eq!(Refused::from_name(other), None, "{other:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_upstream_cannot_mark_its_own_reply() {
+    let reply = b"HTTP/1.1 403 Forbidden\r\nScuttle-Refused: PRIVATE_ADDRESS\r\nSCUTTLE-REFUSED : Request limit\r\nscuttle-refused: Bad request\r\nCache-Control: max-age=9\r\nX-Kept: 1\r\nContent-Length: 2\r\n\r\nok".to_vec();
+    let response = get_through(reply, "\r\n\r\nok").await;
+    let (head, body) = head_and_body(&response);
+    assert!(!head.contains("scuttle"), "{response:?}");
+    // The reply is the upstream's own, so its other headers stay.
+    assert!(
+        head.contains("\r\ncache-control: max-age=9\r\n"),
+        "{response:?}"
+    );
+    assert!(head.contains("\r\nx-kept: 1\r\n"), "{response:?}");
+    assert_eq!(body, "ok");
+}
+
+#[tokio::test]
+async fn an_established_tunnel_is_not_marked() {
+    let (port, _) = recorder();
+    let proxy = loopback_proxy().await;
+    let mut tunnel = send(
+        &proxy,
+        &format!("CONNECT localhost:{port} HTTP/1.1\r\n\r\n"),
+    )
+    .await;
+    let reply = read_tunnel_reply(&mut tunnel).await;
+    let reply = String::from_utf8_lossy(&reply).to_ascii_lowercase();
+    assert!(reply.starts_with("http/1.1 200 "), "{reply:?}");
+    assert!(!reply.contains("scuttle"), "{reply:?}");
+    let url = Url::parse(&format!("https://localhost:{port}/")).unwrap();
+    assert_eq!(proxy.refusals.tunnel(&url), None);
+}
+
+/// Each `CONNECT` authority as headless shell 1255 wrote it, with the URL that the
+/// browser then reported as unreachable (recorded in the design's prototypes).
+const SPELLINGS: [(&str, &str); 14] = [
+    ("public.test:443", "https://public.test/x"),
+    ("public.test:443", "https://public.test:443/x"),
+    ("public.test:8443", "https://public.test:8443/x"),
+    ("public.test.:443", "https://public.test./x"),
+    (
+        "xn--bcher-kva.example:443",
+        "https://xn--bcher-kva.example/x",
+    ),
+    ("xn--fa-hia.example:443", "https://xn--fa-hia.example/x"),
+    ("[::1]:443", "https://[::1]/x"),
+    ("[::1]:8443", "https://[::1]:8443/x"),
+    ("[::ffff:a00:1]:443", "https://[::ffff:a00:1]/x"),
+    ("127.0.0.1:443", "https://127.0.0.1/x"),
+    ("127.0.0.1:444", "https://127.0.0.1:444/x"),
+    ("under_score.example:443", "https://under_score.example/x"),
+    // The browser keeps credentials in the URL; only host and port are looked up.
+    ("public.test:443", "https://user:pw@public.test/x"),
+    ("public.test:443", "https://public.test/x?q=1#f"),
+];
+
+#[tokio::test]
+async fn a_refused_tunnel_is_found_by_the_url_the_browser_reports() {
+    for (authority, reported) in SPELLINGS {
+        let network = Arc::new(Unresolving(Some(std::io::ErrorKind::NotFound)));
+        let proxy = pooled(open(network), &Pools::new()).await;
+        let url = Url::parse(reported).unwrap();
+        assert_eq!(proxy.refusals.tunnel(&url), None, "{reported}");
+        let response = exchange(&proxy, &format!("CONNECT {authority} HTTP/1.1\r\n\r\n")).await;
+        // Known by the time the browser has the reply.
+        let found = proxy.refusals.tunnel(&url);
+        let expected = if response.starts_with("HTTP/1.1 403 ") {
+            Refused::PrivateAddress
+        } else {
+            Refused::CannotFetch
+        };
+        assert_eq!(
+            found,
+            Some(expected),
+            "{authority} {reported}: {response:?}"
+        );
+        for other in ["https://public.test:1/", "https://another.test/"] {
+            assert_eq!(proxy.refusals.tunnel(&Url::parse(other).unwrap()), None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn plain_requests_are_not_recorded_as_tunnels() {
+    let proxy = limited(Limits::default()).await;
+    let request = "GET http://192.168.1.1:443/ HTTP/1.1\r\n\r\n";
+    assert!(exchange(&proxy, request).await.starts_with("HTTP/1.1 403 "));
+    let url = Url::parse("https://192.168.1.1/").unwrap();
+    assert_eq!(proxy.refusals.tunnel(&url), None);
+}
+
+#[test]
+fn the_record_keeps_64_authorities_and_the_latest_refusal_of_each() {
+    let refusals = Refusals::default();
+    let url = |number: usize| Url::parse(&format!("https://host-{number}.test/")).unwrap();
+    for number in 0..65 {
+        refusals.note(Refused::CannotConnect, Some(&url(number)));
+    }
+    assert_eq!(refusals.tunnel(&url(0)), Some(Refused::CannotConnect));
+    assert_eq!(refusals.tunnel(&url(63)), Some(Refused::CannotConnect));
+    // One too many: its kind is unknown.
+    assert_eq!(refusals.tunnel(&url(64)), None);
+    // A recorded authority still takes its latest refusal.
+    refusals.note(Refused::PrivateAddress, Some(&url(5)));
+    assert_eq!(refusals.tunnel(&url(5)), Some(Refused::PrivateAddress));
+}
+
+#[tokio::test]
+async fn only_policy_refusals_count_as_blocked_requests() {
+    let (port, _) = recording_upstream();
+    let proxy = public_proxy_to(port, Limits::default()).await;
+    let reply = response_through(&proxy, "GET http://name.test/ HTTP/1.1\r\n\r\n", "ok").await;
+    assert!(reply.ends_with("ok"), "{reply:?}");
+    assert_eq!(proxy.refusals.blocked_requests(), 0);
+    exchange(&proxy, REFUSED).await;
+    exchange(&proxy, "GET /local HTTP/1.1\r\n\r\n").await;
+    assert_eq!(proxy.refusals.blocked_requests(), 2);
+    // The network failing is not the proxy's policy.
+    let unreachable = public_proxy_to(0, Limits::default()).await;
+    exchange(&unreachable, "CONNECT name.test:443 HTTP/1.1\r\n\r\n").await;
+    let (port, _) = scripted_upstream(b"not HTTP at all\r\n\r\n".to_vec(), true);
+    let garbled = public_proxy_to(port, Limits::default()).await;
+    exchange(&garbled, "GET http://name.test/ HTTP/1.1\r\n\r\n").await;
+    let failing = pooled(open(Arc::new(Unresolving(None))), &Pools::new()).await;
+    exchange(&failing, "CONNECT name.test:443 HTTP/1.1\r\n\r\n").await;
+    for proxy in [unreachable, garbled, failing] {
+        assert_eq!(proxy.refusals.blocked_requests(), 0);
+    }
+}
+
+#[tokio::test]
+async fn requests_beyond_the_cap_are_refused_without_being_looked_up_or_dialed() {
+    let (port, received) = recording_upstream();
+    let network = DialingNetwork::new(&[FIRST], None, port);
+    let limits = Limits {
+        requests: 2,
+        ..Limits::default()
+    };
+    let pools = Pools::new();
+    let proxy = start_with(Reach::Public, open(network.clone()), limits, &pools, |l| l)
+        .await
+        .unwrap();
+    // A forwarded request and a refused one both count.
+    let reply = response_through(&proxy, "GET http://name.test/one HTTP/1.1\r\n\r\n", "ok").await;
+    assert!(reply.ends_with("ok"), "{reply:?}");
+    assert!(exchange(&proxy, REFUSED).await.starts_with("HTTP/1.1 403 "));
+    for request in [
+        "GET http://name.test/three HTTP/1.1\r\n\r\n",
+        "CONNECT name.test:443 HTTP/1.1\r\n\r\n",
+        REFUSED,
+    ] {
+        let response = exchange(&proxy, request).await;
+        assert!(response.starts_with("HTTP/1.1 429 "), "{response:?}");
+        assert!(response.ends_with("\r\n\r\nRequest limit"), "{response:?}");
+    }
+    assert_eq!(network.dialed.lock().unwrap().len(), 1);
+    assert!(!text(&received).contains("/three"));
+    assert_eq!(proxy.refusals.blocked_requests(), 4);
+    let url = Url::parse("https://name.test/").unwrap();
+    assert_eq!(proxy.refusals.tunnel(&url), Some(Refused::RequestLimit));
+    // The cap is one render's: another proxy starts afresh.
+    let next = limited(limits).await;
+    assert!(exchange(&next, REFUSED).await.starts_with("HTTP/1.1 403 "));
+}
+
+/// Until a render can report a refused page as an error, production sets no cap:
+/// `--dump-dom` would return the refusal as a page that rendered.
+#[test]
+fn production_renders_are_not_capped_yet() {
+    assert_eq!(Limits::default().requests, usize::MAX);
+    let refusals = Refusals::default();
+    assert!((0..=MAX_REQUESTS).all(|_| refusals.admit(Limits::default().requests)));
+}
+
+/// The cap that is to apply, counted without any traffic.
+#[test]
+fn the_cap_admits_exactly_a_thousand_requests() {
+    assert_eq!(MAX_REQUESTS, 1000);
+    let refusals = Refusals::default();
+    assert!((0..1000).all(|_| refusals.admit(MAX_REQUESTS)));
+    assert!(!refusals.admit(MAX_REQUESTS));
+    assert!(!refusals.admit(MAX_REQUESTS));
 }

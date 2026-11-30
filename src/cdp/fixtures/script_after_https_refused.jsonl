@@ -1,0 +1,15 @@
+{"dir":">","id":9,"method":"Page.navigate"}
+{"method":"Page.frameStartedNavigating","params":{"frameId":"MAIN","url":"http://public.test:8000/script?ms=15000&to=https://private.test/x","loaderId":"ID1","navigationType":"differentDocument"},"sessionId":"SESSION"}
+{"method":"Network.requestWillBeSent","params":{"requestId":"ID1","loaderId":"ID1","type":"Document","frameId":"MAIN","request":{"url":"http://public.test:8000/script?ms=15000&to=https://private.test/x"}},"sessionId":"SESSION"}
+{"method":"Network.responseReceived","params":{"requestId":"ID1","loaderId":"ID1","type":"Document","frameId":"MAIN","response":{"url":"http://public.test:8000/script?ms=15000&to=https://private.test/x","status":200,"fromServiceWorker":false,"headers":{}}},"sessionId":"SESSION"}
+{"id":9,"result":{"frameId":"MAIN","loaderId":"ID1","isDownload":false},"sessionId":"SESSION"}
+{"method":"Page.frameNavigated","params":{"frame":{"id":"MAIN","loaderId":"ID1","url":"http://public.test:8000/script?ms=15000&to=https://private.test/x"}},"sessionId":"SESSION"}
+{"method":"Page.lifecycleEvent","params":{"frameId":"MAIN","loaderId":"ID1","name":"DOMContentLoaded"},"sessionId":"SESSION"}
+{"method":"Page.lifecycleEvent","params":{"frameId":"MAIN","loaderId":"ID1","name":"load"},"sessionId":"SESSION"}
+{"method":"Page.frameRequestedNavigation","params":{"frameId":"MAIN","reason":"scriptInitiated","url":"https://private.test/x","disposition":"currentTab"},"sessionId":"SESSION"}
+{"method":"Page.frameStartedNavigating","params":{"frameId":"MAIN","url":"https://private.test/x","loaderId":"ID2","navigationType":"differentDocument"},"sessionId":"SESSION"}
+{"method":"Network.requestWillBeSent","params":{"requestId":"ID2","loaderId":"ID2","type":"Document","frameId":"MAIN","request":{"url":"https://private.test/x"}},"sessionId":"SESSION"}
+{"method":"Network.loadingFailed","params":{"requestId":"ID2","type":"Document","errorText":"net::ERR_TUNNEL_CONNECTION_FAILED","canceled":false},"sessionId":"SESSION"}
+{"method":"Page.frameNavigated","params":{"frame":{"id":"MAIN","loaderId":"ID2","url":"chrome-error://chromewebdata/","unreachableUrl":"https://private.test/x"}},"sessionId":"SESSION"}
+{"method":"Page.lifecycleEvent","params":{"frameId":"MAIN","loaderId":"ID2","name":"DOMContentLoaded"},"sessionId":"SESSION"}
+{"method":"Page.lifecycleEvent","params":{"frameId":"MAIN","loaderId":"ID2","name":"load"},"sessionId":"SESSION"}

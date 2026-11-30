@@ -1,0 +1,32 @@
+{"dir":">","id":10,"method":"Page.navigate"}
+{"method":"Page.frameStartedNavigating","params":{"frameId":"MAIN","url":"http://public.test:8000/fa?to=http://other.test:8000/cross","loaderId":"ID1","navigationType":"differentDocument"},"sessionId":"SESSION"}
+{"method":"Network.requestWillBeSent","params":{"requestId":"ID1","loaderId":"ID1","type":"Document","frameId":"MAIN","request":{"url":"http://public.test:8000/fa?to=http://other.test:8000/cross"}},"sessionId":"SESSION"}
+{"method":"Network.responseReceived","params":{"requestId":"ID1","loaderId":"ID1","type":"Document","frameId":"MAIN","response":{"url":"http://public.test:8000/fa?to=http://other.test:8000/cross","status":200,"fromServiceWorker":false,"headers":{}}},"sessionId":"SESSION"}
+{"id":10,"result":{"frameId":"MAIN","loaderId":"ID1","isDownload":false},"sessionId":"SESSION"}
+{"method":"Page.frameNavigated","params":{"frame":{"id":"MAIN","loaderId":"ID1","url":"http://public.test:8000/fa?to=http://other.test:8000/cross"}},"sessionId":"SESSION"}
+{"method":"Page.lifecycleEvent","params":{"frameId":"MAIN","loaderId":"ID1","name":"DOMContentLoaded"},"sessionId":"SESSION"}
+{"method":"Page.lifecycleEvent","params":{"frameId":"MAIN","loaderId":"ID1","name":"load"},"sessionId":"SESSION"}
+{"dir":">","id":11,"method":"Page.createIsolatedWorld"}
+{"dir":">","id":12,"method":"Emulation.setVirtualTimePolicy"}
+{"id":11,"result":{"executionContextId":2},"sessionId":"SESSION"}
+{"dir":">","id":13,"method":"Runtime.evaluate"}
+{"id":12,"result":{},"sessionId":"SESSION"}
+{"method":"Page.frameRequestedNavigation","params":{"frameId":"MAIN","reason":"scriptInitiated","url":"http://other.test:8000/cross","disposition":"currentTab"},"sessionId":"SESSION"}
+{"method":"Page.frameStartedNavigating","params":{"frameId":"MAIN","url":"http://other.test:8000/cross","loaderId":"ID2","navigationType":"differentDocument"},"sessionId":"SESSION"}
+{"method":"Network.requestWillBeSent","params":{"requestId":"ID2","loaderId":"ID2","type":"Document","frameId":"MAIN","request":{"url":"http://other.test:8000/cross"}},"sessionId":"SESSION"}
+{"method":"Network.responseReceived","params":{"requestId":"ID2","loaderId":"ID2","type":"Document","frameId":"MAIN","response":{"url":"http://other.test:8000/cross","status":200,"fromServiceWorker":false,"headers":{}}},"sessionId":"SESSION"}
+{"id":13,"error":{"code":-32000,"message":"Inspected target navigated or closed"},"sessionId":"SESSION"}
+{"method":"Page.frameNavigated","params":{"frame":{"id":"MAIN","loaderId":"ID2","url":"http://other.test:8000/cross"}},"sessionId":"SESSION"}
+{"method":"Page.lifecycleEvent","params":{"frameId":"MAIN","loaderId":"ID2","name":"DOMContentLoaded"},"sessionId":"SESSION"}
+{"method":"Page.lifecycleEvent","params":{"frameId":"MAIN","loaderId":"ID2","name":"load"},"sessionId":"SESSION"}
+{"dir":">","id":14,"method":"Page.createIsolatedWorld"}
+{"id":14,"result":{"executionContextId":4},"sessionId":"SESSION"}
+{"dir":">","id":15,"method":"Runtime.evaluate"}
+{"id":15,"result":{"result":{"type":"object","value":{"html":"<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"></head><body data-start=\"1796003608534\" data-load=\"1796003608544\"><p>cross</p><script>document.body.dataset.start=Date.now();addEventListener('load',e=>{if(e.isTrusted&&e.target===document)document.body.dataset.load=Date.now()});</script><div id=\"m\">{t8000}{t9900}</div><script>addEventListener('load',e=>{if(!e.isTrusted||e.target!==document)return;for(const ms of [8000,9900,10100,12000,25000])setTimeout(()=>m.append('{t'+ms+'}'),ms)})</script></body></html>"}}},"sessionId":"SESSION"}
+{"method":"Emulation.virtualTimeBudgetExpired","params":{},"sessionId":"SESSION"}
+{"dir":">","id":16,"method":"Emulation.setVirtualTimePolicy"}
+{"id":16,"result":{},"sessionId":"SESSION"}
+{"dir":">","id":17,"method":"Page.createIsolatedWorld"}
+{"id":17,"result":{"executionContextId":5},"sessionId":"SESSION"}
+{"dir":">","id":18,"method":"Runtime.evaluate"}
+{"id":18,"result":{"result":{"type":"string","value":"<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"></head><body data-start=\"1796003608534\" data-load=\"1796003608544\"><p>cross</p><script>document.body.dataset.start=Date.now();addEventListener('load',e=>{if(e.isTrusted&&e.target===document)document.body.dataset.load=Date.now()});</script><div id=\"m\">{t8000}{t9900}{t10100}{t12000}{t25000}</div><script>addEventListener('load',e=>{if(!e.isTrusted||e.target!==document)return;for(const ms of [8000,9900,10100,12000,25000])setTimeout(()=>m.append('{t'+ms+'}'),ms)})</script></body></html>"}},"sessionId":"SESSION"}
