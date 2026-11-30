@@ -145,7 +145,12 @@ impl Server {
 
     fn call(&mut self, tool: &str, arguments: Value) -> String {
         let result = self.request("tools/call", json!({"name":tool,"arguments":arguments}));
-        result["content"][0]["text"].as_str().unwrap().to_owned()
+        let blocks = result["content"].as_array().unwrap();
+        blocks
+            .iter()
+            .map(|block| block["text"].as_str().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// Requires the call itself to be refused for its address. A refusal by the browser
@@ -521,6 +526,90 @@ fn the_server_lists_its_tools_and_searches_a_local_endpoint() {
     assert_eq!(names, ["pdf_page", "web_fetch", "web_search"]);
     let text = server.call("web_search", json!({"query":"test"}));
     assert!(text.contains("Example result"), "{text}");
+}
+
+#[test]
+fn web_fetch_advertises_its_window_parameters_and_their_bounds() {
+    let mut server = Server::start();
+    let tools = server.request("tools/list", json!({}));
+    let fetch = tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "web_fetch")
+        .unwrap();
+    let properties = &fetch["inputSchema"]["properties"];
+    let start = &properties["start_index"];
+    assert_eq!(start["minimum"], 0, "{start}");
+    assert_eq!(start["default"], 0, "{start}");
+    let length = &properties["max_length"];
+    assert_eq!(length["minimum"], 1, "{length}");
+    assert_eq!(length["maximum"], 100_000, "{length}");
+    assert_eq!(length["default"], 20_000, "{length}");
+    assert_eq!(fetch["inputSchema"]["required"], json!(["url"]));
+    // A client has to be told how to go on, and what that costs.
+    let description = fetch["description"].as_str().unwrap();
+    for part in ["next_index", "start_index", "fetches the page again"] {
+        assert!(description.contains(part), "{part}: {description}");
+    }
+}
+
+#[test]
+fn a_rendered_page_is_returned_in_windows() {
+    let mut server = Server::start_with(&[LOCAL_RENDER]);
+    let url = format!("http://localhost:{}/", server.canary);
+    let mut windows = String::new();
+    let mut start = json!(0);
+    for _ in 0..20 {
+        let arguments = json!({"url":url,"render_js":true,"start_index":start,"max_length":5});
+        let result = server.request(
+            "tools/call",
+            json!({"name":"web_fetch","arguments":arguments}),
+        );
+        let content = result["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2, "{result}");
+        let metadata: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(metadata["kind"], "rendered_html", "{metadata}");
+        assert_eq!(metadata["url"], url, "{metadata}");
+        assert!(metadata["status"].is_null(), "{metadata}");
+        assert_eq!(metadata["start_index"], start, "{metadata}");
+        windows.push_str(content[1]["text"].as_str().unwrap());
+        start = metadata["next_index"].clone();
+        if start.is_null() {
+            assert_eq!(windows, "canary-secret\n");
+            return;
+        }
+    }
+    panic!("no end: {windows}");
+}
+
+#[test]
+fn bad_window_parameters_are_tool_errors() {
+    // A private address: should a bad value ever get through, nothing leaves this machine.
+    let mut server = Server::start();
+    for (arguments, expected) in [
+        (
+            json!({"url":"http://10.0.0.1/","max_length":0}),
+            "max_length must be between 1 and 100000",
+        ),
+        (
+            json!({"url":"http://10.0.0.1/","max_length":100_001}),
+            "max_length must be between 1 and 100000",
+        ),
+        (
+            json!({"url":"http://10.0.0.1/","start_index":-1}),
+            "failed to deserialize parameters",
+        ),
+    ] {
+        let result = server.request(
+            "tools/call",
+            json!({"name":"web_fetch","arguments":arguments}),
+        );
+        assert_eq!(result["isError"], true, "{arguments}: {result}");
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with(expected), "{arguments}: {text}");
+    }
+    assert!(!server.browser_ran());
 }
 
 #[test]

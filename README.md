@@ -73,7 +73,7 @@ Web pages and PDFs work with no other service. To render JavaScript pages, [set 
 
 | Tool | What your agent gets |
 |---|---|
-| `web_fetch` | A web page, text file or PDF as text, or an image. Set `render_js: true` to run a page's JavaScript first |
+| `web_fetch` | A web page, text file or PDF as text, long ones a window at a time, or an image. Set `render_js: true` to run a page's JavaScript first |
 | `pdf_page` | One PDF page as a PNG, for scans and diagrams |
 | `web_search` | Titles, URLs and snippets from your SearXNG |
 
@@ -88,8 +88,21 @@ Web pages and PDFs work with no other service. To render JavaScript pages, [set 
 {"name": "web_fetch", "arguments": {"url": "https://example.com"}}
 ```
 
+The first block describes the text and the second is the text itself:
+
 ```json
-{"url": "https://example.com/", "status": 200, "kind": "text", "content": "…", "truncated": false}
+{
+  "content": [
+    {"type": "text", "text": "{\"url\":\"https://example.com/\",\"status\":200,\"kind\":\"text\",\"start_index\":0,\"returned_chars\":19873,\"total_chars\":51234,\"next_index\":19873}"},
+    {"type": "text", "text": "…"}
+  ]
+}
+```
+
+While `next_index` is not `null`, read on from there. Each call fetches the page again.
+
+```json
+{"name": "web_fetch", "arguments": {"url": "https://example.com", "start_index": 19873}}
 ```
 
 **pdf_page**
@@ -205,6 +218,7 @@ The tests start local servers and use `/bin/sh`, `curl`, `ps`, `kill` and `perl`
 | `src/proxy.rs` | Filtering proxy for browser rendering, built on `hyper` |
 | `src/worker.rs` | Child processes, their limits, and the browser supervisor |
 | `src/sweep.rs` | Browser run folders and removal of leftovers |
+| `src/window.rs` | The part of a long text that one call returns |
 
 </details>
 

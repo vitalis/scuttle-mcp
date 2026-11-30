@@ -39,24 +39,50 @@ Titles are cut at 500 characters and snippets at 1200. URLs are returned in norm
 |---|---|---|---|
 | `url` | string | yes | Page, document or image URL |
 | `render_js` | boolean | no | Default `false`. Runs the page in headless Chromium first. |
+| `start_index` | integer | no | 0 or more; default 0. Where in the text to start, counting characters from 0 |
+| `max_length` | integer | no | 1 to 100000; default 20000. The most characters of text to return |
 
 ### Text output
 
-HTML, other text, JSON, XML and PDF text come back as one text block containing:
+HTML, other text, JSON, XML and PDF text come back as two text blocks. The first is JSON written by the server, which describes the second:
 
 ```json
-{"url": "https://…", "status": 200, "kind": "text", "content": "…", "truncated": false}
+{"url": "https://…", "status": 200, "kind": "text", "start_index": 0, "returned_chars": 19873, "total_chars": 512340, "next_index": 19873}
 ```
+
+The second block is the text itself, converted or extracted from the page or document, with real line breaks, no JSON around it and nothing added by the server. Everything in it comes from the page or document, including anything that looks like the first block. Read these fields from the first block only.
 
 | Field | Meaning |
 |---|---|
 | `url` | Final URL after redirects. For rendered pages, the requested URL. |
 | `status` | HTTP status, or `null` for rendered pages |
 | `kind` | `text`, `pdf` or `rendered_html` |
-| `content` | Up to 100,000 characters |
-| `truncated` | `true` if content was cut |
+| `start_index` | Where this window starts |
+| `returned_chars` | Characters in the second block |
+| `total_chars` | Characters in the whole text, as converted for this call |
+| `next_index` | Where the next window starts, or `null` if this window reaches the end |
+| `note` | Present only for a PDF without extractable text: it says to use `pdf_page`. There is no OCR |
 
-An HTTP error status such as 404 is **not** a tool error here: the body is returned with its status. A PDF without extractable text says to use `pdf_page`. There is no OCR.
+If there is no text, `total_chars` is 0 and there is **no second block**.
+
+An HTTP error status such as 404 is **not** a tool error here: the body is returned with its status.
+
+### Reading long text
+
+One call returns at most `max_length` characters, 20,000 by default. While `next_index` is not `null`, call again with the same `url` and `render_js`, and `start_index` set to `next_index`. Footnoted link targets of an HTML page are at the end of its text. You can also start near `total_chars` to read only the end.
+
+```json
+{"name": "web_fetch", "arguments": {"url": "https://example.com/long-page", "start_index": 19873, "max_length": 20000}}
+```
+
+- Characters are Unicode scalar values, so a window never splits a UTF-8 sequence. It can split what looks like one character but is several, such as some emoji or a letter with a combining accent. In text that is not HTML or PDF, each invalid UTF-8 sequence is replaced by U+FFFD, which counts as one character.
+- If text follows a window and there is a line feed among the window's last tenth (`max_length` divided by 10, rounded down), the window ends just after the last such line feed. `returned_chars` can therefore be less than `max_length`, so always continue from `next_index`.
+- A `start_index` at or past the end is a tool error. For an empty text, 0 is allowed and any other value is an error.
+- Nothing is kept between calls. **Each call fetches the page again** and converts the whole of it, under the same limits, however small the window. A page that changes between calls can give windows that overlap or leave gaps; a different `total_chars` shows that it changed, but the same value does not prove that it did not.
+- With `render_js`, **each window is a full browser render**, which can take up to 30 seconds and uses one of the 2 child process slots. For a long rendered page, use a large `max_length` rather than many small windows.
+- A client may limit how much of a result it shows. A large `max_length` can pass that limit.
+
+**Changed after 0.1.x:** the result used to be one JSON object with `content` and `truncated`. The text is now the second block, `content` and `truncated` are gone, and `next_index` not being `null` means there is more. The default amount of text fell from 100,000 characters to 20,000.
 
 ### HTML as text
 
@@ -66,7 +92,7 @@ A page without tables is not wrapped. A paragraph, heading or list item is not b
 
 A page with any table, including one used only for layout, is wrapped at 100 columns. On such a page, words, URLs and preformatted lines that do not fit are split, both inside and outside tables.
 
-Link targets are listed as numbered footnotes at the end. The server does not wrap them on either kind of page, but a carriage return or a line separator (U+2028) in a link that is not normalized or resolved can still break its footnote.
+Link targets are listed as numbered footnotes at the end of the text, so on a long page they are in its last windows. The server does not wrap them on either kind of page, but a carriage return or a line separator (U+2028) in a link that is not normalized or resolved can still break its footnote.
 
 For pages that are not rendered, relative links are made absolute against the page's first `<base href>`, ignoring any inside `<noscript>`, or else against the final URL after redirects.
 
@@ -78,11 +104,11 @@ A link stays as written if it cannot be resolved, or if it or its result is over
 
 ### Image output
 
-PNG, JPEG, GIF and WebP are recognized from their first bytes. The result has a text block with the URL and status, then an MCP image block.
+PNG, JPEG, GIF and WebP are recognized from their first bytes. The result has a text block with the URL and status, then an MCP image block. Images ignore `start_index` and `max_length`, although an invalid value is still refused.
 
 ### Rendered pages
 
-With `render_js: true`, Chromium loads the page and the server converts the resulting HTML to text. The HTTP status and final redirected URL are not available, so relative links are made absolute only if the page has an absolute `<base href>`; otherwise they are left as written. See [HTML as text](#html-as-text). Chromium gets a 10-second virtual time budget. Pages that need clicks or a sign-in will not work.
+With `render_js: true`, Chromium loads the page and the server converts the resulting HTML to text. The HTTP status and final redirected URL are not available, so relative links are made absolute only if the page has an absolute `<base href>`; otherwise they are left as written. See [HTML as text](#html-as-text). Chromium gets a 10-second virtual time budget. Pages that need clicks or a sign-in will not work. Each call renders the page again, including each window of a long page; see [Reading long text](#reading-long-text).
 
 Every render goes through a filtering proxy. It serves at most 64 connections at once, drops a request header not completed within 10 seconds, and tries at most 8 addresses for a name. Some replies that a browser may accept, such as a status line with two spaces, `ICY` or HTTP/0.9, come back as a 502. The proxy handles one plain-HTTP request per connection and does not relay plain-HTTP connection upgrades. WebSockets go through a tunnel to a checked address. A browser rule is meant to stop WebRTC in a rendered page from resolving hostnames; this was tested with `localhost` only.
 
@@ -95,6 +121,9 @@ If the browser's request is blocked, for example because a hostname resolves to 
 | Message | Meaning |
 |---|---|
 | `Invalid URL` / `URL must be HTTP or HTTPS and must not contain credentials` | Bad `url` |
+| `max_length must be between 1 and 100000` | Bad `max_length`. Checked before anything is fetched |
+| `failed to deserialize parameters: …` | A parameter has the wrong type, such as a negative or fractional `start_index` |
+| `start_index <n> is past the end of the text (<total> characters)` | No text at that position. The page may have changed since the last call. Found only after the page is fetched and converted |
 | `Blocked a local, private or block-listed address. …` | See [Security](security.md) |
 | `Could not fetch the page` | Network failure, timeout or too many redirects |
 | `Could not read the response` | The response broke off |
@@ -139,7 +168,7 @@ Besides the URL and block messages above:
 | Limit | Value |
 |---|---|
 | Download size | 20 MB |
-| Returned text | 100,000 characters |
+| Text returned by one `web_fetch` call | 20,000 characters by default; `max_length` up to 100,000. The rest can be read with further calls |
 | Resolving relative links | 2,000,000 bytes per page |
 | HTTP request, including the body | 30 seconds |
 | Redirects (HTTP requests made by the server) | 5 |

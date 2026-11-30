@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Breaking: `web_fetch` text results have a new shape.** Instead of one JSON object, a result is now two text blocks: a JSON description (`url`, `status`, `kind`, `start_index`, `returned_chars`, `total_chars`, `next_index`), then the text itself, unescaped. The `content` and `truncated` fields are gone: the text is the second block, and there is more of it when `next_index` is not `null`. If there is no text, there is no second block. For a PDF without extractable text, the advice to use `pdf_page` moved from `content` to a `note` field in the description. Image, `pdf_page` and `web_search` results have not changed.
+- **Breaking: `web_fetch` now returns up to 20,000 characters by default**, down from 100,000. Set `max_length` (1 to 100,000) to change this.
+- `web_fetch` can now read all of a page's converted text, a window at a time, with the new `start_index` and `max_length` parameters. Before, anything past 100,000 characters, often including a long page's list of link targets, could not be read at all. Each call fetches, and with `render_js` renders, the page again.
+
 ## 0.1.2
 
 - Link targets in HTML footnotes are no longer wrapped.

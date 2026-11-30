@@ -8,6 +8,7 @@ mod process;
 mod conversion;
 mod failures;
 mod isolated;
+mod paging;
 mod queue;
 mod render;
 mod search;
@@ -102,6 +103,7 @@ pub(crate) fn built_server() -> PathBuf {
         "src/network.rs",
         "src/proxy.rs",
         "src/sweep.rs",
+        "src/window.rs",
         "src/worker.rs",
     ] {
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(source);
@@ -128,6 +130,8 @@ fn fetch(url: &str) -> FetchArgs {
     FetchArgs {
         url: url.into(),
         render_js: None,
+        start_index: None,
+        max_length: None,
     }
 }
 fn page(url: &str, page: u32) -> PdfPageArgs {
@@ -141,11 +145,21 @@ fn assert_ran_one(output: &[u8]) {
     let output = String::from_utf8_lossy(output);
     assert!(output.contains("running 1 test"), "no test ran: {output}");
 }
-fn text_content(blocks: &[ContentBlock]) -> String {
-    serde_json::to_value(&blocks[0]).unwrap()["text"]
+fn block_text(block: &ContentBlock) -> String {
+    serde_json::to_value(block).unwrap()["text"]
         .as_str()
         .unwrap()
         .to_owned()
+}
+/// What the server says about a text result, from its first block.
+fn description(blocks: &[ContentBlock]) -> serde_json::Value {
+    serde_json::from_str(&block_text(&blocks[0])).unwrap()
+}
+/// The page's text in a text result. Fails if there is none, so that a check for what a
+/// page must not contain cannot pass by looking at nothing.
+fn page_text(blocks: &[ContentBlock]) -> String {
+    assert_eq!(blocks.len(), 2, "{blocks:?}");
+    block_text(&blocks[1])
 }
 fn pdf() -> Vec<u8> {
     pdf_with_stream("BT /F1 24 Tf 60 700 Td (Hello PDF) Tj ET")
@@ -199,27 +213,6 @@ fn url_validation_and_image_signatures() {
     }
     assert_eq!(image_mime(b"RIFF0000nope"), None);
     assert_eq!(image_mime(b""), None);
-}
-#[test]
-fn text_result_counts_unicode_characters_and_truncates() {
-    let input = "é".repeat(MAX_CHARS + 1);
-    let result: serde_json::Value = serde_json::from_str(&text_result(
-        "https://example.com",
-        Some(200),
-        &input,
-        "text",
-    ))
-    .unwrap();
-    assert_eq!(result["truncated"], true);
-    assert_eq!(
-        result["content"].as_str().unwrap().chars().count(),
-        MAX_CHARS
-    );
-    assert_eq!(result["status"], 200);
-    let short: serde_json::Value =
-        serde_json::from_str(&text_result("x", None, "ok", "text")).unwrap();
-    assert_eq!(short["truncated"], false);
-    assert!(short["status"].is_null());
 }
 #[tokio::test]
 async fn search_validates_query_and_limit_before_network() {
@@ -303,7 +296,7 @@ async fn fetch_handles_text_html_images_and_unsupported_types() {
         "",
     );
     let result = web(&url).fetch(fetch(&named(&url))).await.unwrap();
-    assert!(text_content(&result).contains("Hello world"));
+    assert!(page_text(&result).contains("Hello world"));
     let url = fixture(
         404,
         "application/json",
@@ -311,9 +304,8 @@ async fn fetch_handles_text_html_images_and_unsupported_types() {
         "",
     );
     let result = web(&url).fetch(fetch(&named(&url))).await.unwrap();
-    let v: serde_json::Value = serde_json::from_str(&text_content(&result)).unwrap();
-    assert_eq!(v["status"], 404);
-    assert!(v["content"].as_str().unwrap().contains("missing"));
+    assert_eq!(description(&result)["status"], 404);
+    assert!(page_text(&result).contains("missing"));
     let url = fixture(200, "application/octet-stream", b"GIF89a".to_vec(), "");
     let result = web(&url).fetch(fetch(&named(&url))).await.unwrap();
     assert_eq!(
@@ -340,7 +332,7 @@ async fn fetch_handles_text_html_images_and_unsupported_types() {
 async fn fetch_extracts_pdf_and_reports_corrupt_pdf() {
     let url = fixture(200, "application/pdf", pdf(), "");
     let result = web(&url).fetch(fetch(&named(&url))).await.unwrap();
-    assert!(text_content(&result).contains("Hello PDF"));
+    assert!(page_text(&result).contains("Hello PDF"));
     let url = fixture(200, "application/pdf", b"%PDF-broken".to_vec(), "");
     assert!(
         web(&url)
@@ -520,7 +512,8 @@ fn browser_discovery_knows_each_cached_shell_layout() {
 async fn pdf_without_text_explains_visual_page_option() {
     let url = fixture(200, "application/pdf", pdf_with_stream(""), "");
     let result = web(&url).fetch(fetch(&named(&url))).await.unwrap();
-    assert!(text_content(&result).contains("No extractable text"));
+    let note = description(&result)["note"].to_string();
+    assert!(note.contains("No extractable text"), "{note}");
 }
 
 #[tokio::test]
@@ -552,14 +545,14 @@ async fn fetch_renders_javascript_in_browser() {
         let tools = web("http://127.0.0.1:1");
         let result = tools
             .fetch(FetchArgs {
-                url: "https://example.com".into(),
                 render_js: Some(true),
+                ..fetch("https://example.com")
             })
             .await
             .unwrap();
-        let json: serde_json::Value = serde_json::from_str(&text_content(&result)).unwrap();
+        let json = description(&result);
         assert_eq!(json["kind"], "rendered_html");
-        let content = json["content"].as_str().unwrap();
+        let content = page_text(&result);
         assert!(content.contains("browser test"));
         // The page's final URL is not known, so the link stays as written.
         assert!(
@@ -859,10 +852,10 @@ impl network::Network for FakeInternet {
 
 async fn render(tools: &WebTools, url: String) -> String {
     let args = FetchArgs {
-        url,
         render_js: Some(true),
+        ..fetch(&url)
     };
-    text_content(&tools.fetch(args).await.unwrap())
+    page_text(&tools.fetch(args).await.unwrap())
 }
 
 /// What a page's site tries to load from the other side: by redirect, then as an
@@ -1246,6 +1239,11 @@ const ROOMY: Limits = Limits {
     time: Duration::from_secs(30),
     memory: 1 << 30,
 };
+/// The largest window, from the start.
+const WHOLE: Span = Span {
+    start: 0,
+    max_length: MAX_LENGTH,
+};
 
 /// An HTML page as the server sends it to a child.
 fn page_input(page: &[u8]) -> Vec<u8> {
@@ -1258,7 +1256,7 @@ async fn job(job: Job, input: Vec<u8>, limits: Limits) -> Result<Vec<u8>, Failur
 
 #[tokio::test]
 async fn jobs_return_results_and_report_why_they_fail() {
-    let text = job(Job::Html, page_input(b"<p>hello</p>"), ROOMY)
+    let text = job(Job::Html(WHOLE), page_input(b"<p>hello</p>"), ROOMY)
         .await
         .unwrap();
     assert!(String::from_utf8(text).unwrap().contains("hello"));
@@ -1271,18 +1269,6 @@ async fn jobs_return_results_and_report_why_they_fail() {
 }
 
 #[tokio::test]
-async fn job_output_is_capped_just_past_the_text_limit() {
-    let html = format!("<p>{}</p>", "word ".repeat(MAX_CHARS));
-    let text = job(Job::Html, page_input(html.as_bytes()), ROOMY)
-        .await
-        .unwrap();
-    assert_eq!(
-        String::from_utf8(text).unwrap().chars().count(),
-        MAX_CHARS + 1
-    );
-}
-
-#[tokio::test]
 async fn job_stops_at_its_time_limit() {
     // Parsing time grows with the square of this nesting depth.
     let limits = Limits {
@@ -1291,7 +1277,7 @@ async fn job_stops_at_its_time_limit() {
     };
     let started = std::time::Instant::now();
     let result = job(
-        Job::Html,
+        Job::Html(WHOLE),
         page_input("<div>".repeat(100_000).as_bytes()),
         limits,
     )
@@ -1308,7 +1294,7 @@ async fn job_stops_at_its_memory_limit() {
     };
     let html = page_input("<p>x</p>".repeat(100_000).as_bytes());
     assert_eq!(
-        job(Job::Html, html, limits).await,
+        job(Job::Html(WHOLE), html, limits).await,
         Err(Failure::OutOfMemory)
     );
 }
@@ -1316,7 +1302,7 @@ async fn job_stops_at_its_memory_limit() {
 #[tokio::test]
 async fn crashing_job_is_reported_without_ending_the_caller() {
     assert_eq!(
-        job(Job::PdfText, recursive_pdf(), ROOMY).await,
+        job(Job::PdfText(WHOLE), recursive_pdf(), ROOMY).await,
         Err(Failure::Crashed)
     );
 }
@@ -1461,6 +1447,8 @@ fn parsing_child_enforces_its_own_deadline() {
         "200",
         "1073741824",
         "html",
+        "0",
+        "20000",
     ]
     .map(str::to_owned);
     assert_eq!(
@@ -1499,7 +1487,12 @@ async fn every_parsing_job_waits_for_a_slot() {
         children: Arc::new(Semaphore::new(0)),
         ..web("http://127.0.0.1:1")
     };
-    for kind in [Job::Html, Job::RenderedHtml, Job::PdfText, Job::PdfPage(1)] {
+    for kind in [
+        Job::Html(WHOLE),
+        Job::RenderedHtml(WHOLE),
+        Job::PdfText(WHOLE),
+        Job::PdfPage(1),
+    ] {
         let job = tools.parse(kind, pdf(), ROOMY);
         let waited = tokio::time::timeout(Duration::from_millis(500), job).await;
         assert!(waited.is_err(), "{kind:?} ran without a slot");
@@ -1670,7 +1663,7 @@ async fn parsing_child_reads_no_more_than_the_download_cap() {
     html.resize(MAX_BYTES, b'x');
     html.extend_from_slice(b"--><p>past the cap</p>");
     let input = worker::html_input("https://example.com/", html);
-    let text = job(Job::Html, input, ROOMY).await.unwrap();
+    let text = job(Job::Html(WHOLE), input, ROOMY).await.unwrap();
     let text = String::from_utf8(text).unwrap();
     assert!(
         text.contains("start") && !text.contains("past the cap"),

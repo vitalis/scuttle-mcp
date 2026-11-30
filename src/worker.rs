@@ -27,8 +27,9 @@ use tokio::{
 };
 
 use crate::{
-    MAX_BYTES, MAX_CHARS, MAX_LINK_BYTES, html, render_pdf_page,
+    MAX_BYTES, MAX_LINK_BYTES, html, render_pdf_page,
     sweep::{self, Run},
+    window::{Span, Window},
 };
 
 /// The first argument that turns the server into a child.
@@ -39,6 +40,8 @@ const OUT_OF_MEMORY: i32 = 125;
 const NOT_STARTED: i32 = 126;
 /// How long after its limit a child ends itself, if the server has not done so.
 const GRACE: Duration = Duration::from_secs(2);
+/// Room for the reason that a text job gives when it fails.
+const MAX_REASON_BYTES: usize = 256;
 /// How long to keep reading browser output after its supervisor has exited.
 const DRAIN: Duration = Duration::from_secs(1);
 
@@ -139,39 +142,62 @@ fn read_page_url(input: &mut impl BufRead) -> Option<String> {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Job {
-    /// A fetched page, whose input `html_input` makes.
-    Html,
+    /// A fetched page, whose input `html_input` makes. Like the other text jobs, it
+    /// converts the whole document and returns one window of the text, as
+    /// `Window::encode` writes it.
+    Html(Span),
     /// A page that the browser printed. Its URL is not known, so its input is only the
     /// page.
-    RenderedHtml,
-    PdfText,
+    RenderedHtml(Span),
+    /// Text that is only white space counts as no text.
+    PdfText(Span),
     PdfPage(u32),
 }
 
 impl Job {
-    fn arguments(self) -> Vec<String> {
+    /// The most bytes the server reads of this job's result or reason. For text, that
+    /// is what the window can hold, with room for any reason.
+    fn output_limit(self) -> usize {
         match self {
-            Job::Html => vec!["html".into()],
-            Job::RenderedHtml => vec!["rendered-html".into()],
-            Job::PdfText => vec!["pdf-text".into()],
+            Job::Html(span) | Job::RenderedHtml(span) | Job::PdfText(span) => {
+                Window::max_encoded_bytes(span).max(MAX_REASON_BYTES)
+            }
+            Job::PdfPage(_) => MAX_BYTES,
+        }
+    }
+
+    fn arguments(self) -> Vec<String> {
+        let windowed = |name: &str, span: Span| {
+            vec![
+                name.into(),
+                span.start.to_string(),
+                span.max_length.to_string(),
+            ]
+        };
+        match self {
+            Job::Html(span) => windowed("html", span),
+            Job::RenderedHtml(span) => windowed("rendered-html", span),
+            Job::PdfText(span) => windowed("pdf-text", span),
             Job::PdfPage(page) => vec!["pdf-page".into(), page.to_string()],
         }
     }
 
     /// `page_url` is where a fetched HTML page came from, and empty for other jobs.
     fn run(self, page_url: &str, input: Vec<u8>) -> Result<Vec<u8>, String> {
-        // One character over the limit lets the server report truncation.
-        let limited = |text: String| text.chars().take(MAX_CHARS + 1).collect::<String>().into();
-        let converted = |page_url| {
+        let windowed = |text: &str, span| Window::of(text.chars(), span).encode();
+        let converted = |page_url, span| {
             html::to_text(&input, page_url)
-                .map(limited)
+                .map(|text| windowed(&text, span))
                 .map_err(|_| "Could not read the HTML page".into())
         };
         match self {
-            Job::Html => converted(Some(page_url)),
-            Job::RenderedHtml => converted(None),
-            Job::PdfText => pdf_extract::extract_text_from_mem(&input)
-                .map(limited)
+            Job::Html(span) => converted(Some(page_url), span),
+            Job::RenderedHtml(span) => converted(None, span),
+            Job::PdfText(span) => pdf_extract::extract_text_from_mem(&input)
+                .map(|text| {
+                    let blank = text.trim().is_empty();
+                    windowed(if blank { "" } else { &text }, span)
+                })
                 .map_err(|_| "Could not extract PDF text".into()),
             Job::PdfPage(page) => render_pdf_page(input, page),
         }
@@ -231,9 +257,15 @@ pub async fn run(
         let writer = async move {
             // A child that ends early closes the pipe; its exit status says why.
             let _ = stdin.write_all(&input).await;
+            Ok(())
         };
-        let (_, output) = tokio::join!(writer, read_capped(stdout));
-        let output = output.ok_or(Failure::Crashed)?;
+        let reader = async {
+            read_capped(stdout, job.output_limit())
+                .await
+                .ok_or(Failure::Crashed)
+        };
+        // An overrun ends the job at once, even if the child never reads its input.
+        let ((), output) = tokio::try_join!(writer, reader)?;
         let status = child.wait().await.map_err(|_| Failure::Crashed)?;
         match status.code() {
             Some(0) => match output.split_first() {
@@ -254,11 +286,11 @@ pub async fn run(
         .map_err(|_| Failure::TimedOut)?
 }
 
-/// Reads to the end, or returns `None` once the output passes the size limit.
-async fn read_capped(reader: impl tokio::io::AsyncRead + Unpin) -> Option<Vec<u8>> {
+/// Reads to the end, or returns `None` once the output passes `limit` bytes.
+async fn read_capped(reader: impl tokio::io::AsyncRead + Unpin, limit: usize) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     // One extra byte for the status prefix, and one to detect an overrun.
-    let allowed = MAX_BYTES + 1;
+    let allowed = limit + 1;
     reader
         .take(allowed as u64 + 1)
         .read_to_end(&mut bytes)
@@ -366,10 +398,18 @@ fn job_child(mut arguments: impl Iterator<Item = String>) -> Option<i32> {
     let parent: u32 = arguments.next()?.parse().ok()?;
     let time = Duration::from_millis(arguments.next()?.parse().ok()?);
     let memory: usize = arguments.next()?.parse().ok()?;
-    let job = match arguments.next()?.as_str() {
-        "html" => Job::Html,
-        "rendered-html" => Job::RenderedHtml,
-        "pdf-text" => Job::PdfText,
+    let kind = arguments.next()?;
+    let mut number = || arguments.next()?.parse::<usize>().ok();
+    let mut span = || {
+        Some(Span {
+            start: number()?,
+            max_length: number()?,
+        })
+    };
+    let job = match kind.as_str() {
+        "html" => Job::Html(span()?),
+        "rendered-html" => Job::RenderedHtml(span()?),
+        "pdf-text" => Job::PdfText(span()?),
         "pdf-page" => Job::PdfPage(arguments.next()?.parse().ok()?),
         _ => return None,
     };
@@ -386,8 +426,8 @@ fn job_child(mut arguments: impl Iterator<Item = String>) -> Option<i32> {
     ALLOCATION_LIMIT.store(memory, Ordering::Relaxed);
     let mut stdin = std::io::stdin().lock();
     let page_url = match job {
-        Job::Html => read_page_url(&mut stdin)?,
-        Job::RenderedHtml | Job::PdfText | Job::PdfPage(_) => String::new(),
+        Job::Html(_) => read_page_url(&mut stdin)?,
+        Job::RenderedHtml(_) | Job::PdfText(_) | Job::PdfPage(_) => String::new(),
     };
     let mut input = Vec::new();
     stdin.take(MAX_BYTES as u64).read_to_end(&mut input).ok()?;

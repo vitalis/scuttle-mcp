@@ -97,7 +97,7 @@ fn web_with_less_parsing_memory(directory: &Path) -> WebTools {
     let script = fake_browser(
         directory,
         &format!(
-            "[ \"$5\" = 1073741824 ] || exit 1\nexec '{}' \"$1\" \"$2\" \"$3\" \"$4\" {} \"$6\"",
+            "[ \"$5\" = 1073741824 ] || exit 1\nworker=$1 job=$2 parent=$3 time=$4\nshift 5\nexec '{}' \"$worker\" \"$job\" \"$parent\" \"$time\" {} \"$@\"",
             built_server().display(),
             64 << 20
         ),
@@ -117,7 +117,7 @@ async fn a_table_bomb_is_stopped_and_the_tools_keep_working() {
     assert!(error.contains("too much memory"), "{error}");
     let fine = serving("text/html", b"<h1>still here</h1>".to_vec());
     let result = tools.fetch(fetch(&fine)).await.unwrap();
-    assert!(text_content(&result).contains("still here"));
+    assert!(page_text(&result).contains("still here"));
 }
 
 #[tokio::test]

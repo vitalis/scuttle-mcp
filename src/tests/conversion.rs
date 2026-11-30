@@ -2,15 +2,10 @@
 
 use super::*;
 
-/// The `content` of an HTML page fetched from a local site.
+/// The text of an HTML page fetched from a local site.
 async fn converted(html: &str) -> String {
     let url = fixture(200, "text/html", html.as_bytes().to_vec(), "");
-    content_of(&web(&url).fetch(fetch(&named(&url))).await.unwrap())
-}
-
-fn content_of(blocks: &[ContentBlock]) -> String {
-    let result: serde_json::Value = serde_json::from_str(&text_content(blocks)).unwrap();
-    result["content"].as_str().unwrap().to_owned()
+    page_text(&web(&url).fetch(fetch(&named(&url))).await.unwrap())
 }
 
 const LONG_URL: &str = "https://github.com/microsoft/vscode-copilot-chat/wiki/customize-copilot-overview-and-then-some-more-path?q=1";
@@ -193,8 +188,14 @@ async fn deeply_nested_blocks_still_convert() {
 
 /// What the HTML child makes of `html` within `limits`.
 async fn child_text(html: &str, limits: Limits) -> Result<String, Failure> {
-    let text = job(Job::Html, page_input(html.as_bytes()), limits).await?;
-    Ok(String::from_utf8(text).unwrap())
+    let output = job(Job::Html(WHOLE), page_input(html.as_bytes()), limits).await?;
+    let window = Window::decode(&output, WHOLE).unwrap();
+    assert_eq!(
+        window.text.chars().count(),
+        window.total,
+        "not the whole text"
+    );
+    Ok(window.text)
 }
 
 #[tokio::test]
@@ -290,7 +291,7 @@ async fn targets(head: &str, links: &[&str]) -> (Vec<String>, String) {
         _ => (200, String::new(), page.clone()),
     });
     let url = format!("http://{FIXTURE_HOST}:{port}/start");
-    let text = content_of(&web(&url).fetch(fetch(&url)).await.unwrap());
+    let text = page_text(&web(&url).fetch(fetch(&url)).await.unwrap());
     let found = text
         .lines()
         .filter_map(|line| line.strip_prefix('[')?.split_once("]: "))
@@ -513,7 +514,7 @@ async fn an_overlong_page_url_leaves_every_link_as_written() {
     let url = format!("https://page.test/{}", "p".repeat(MAX_LINK_BYTES));
     let html = b"<base href=\"https://base.test/\"><a href=\"a\">l</a>".to_vec();
     let input = worker::html_input(&url, html);
-    let text = job(Job::Html, input, ROOMY).await.unwrap();
+    let text = job(Job::Html(WHOLE), input, ROOMY).await.unwrap();
     assert_has_line(&String::from_utf8(text).unwrap(), "[1]: a");
 }
 
@@ -521,7 +522,7 @@ async fn an_overlong_page_url_leaves_every_link_as_written() {
 async fn fetched_as(content_type: &str, body: &str) -> Result<String, String> {
     let url = fixture(200, content_type, body.as_bytes().to_vec(), "");
     let blocks = web(&url).fetch(fetch(&named(&url))).await?;
-    Ok(content_of(&blocks))
+    Ok(page_text(&blocks))
 }
 
 const MARKUP: &str = "<h1>Title</h1>";
@@ -690,11 +691,7 @@ async fn a_real_browser_render_keeps_lines_whole_and_resolves_links_only_with_a_
         ..web("http://127.0.0.1:1")
     };
     let origin = format!("http://127.0.0.1:{port}");
-    let rendered = async |path: &str| {
-        let text = render(&tools, format!("{origin}{path}")).await;
-        let result: serde_json::Value = serde_json::from_str(&text).unwrap();
-        result["content"].as_str().unwrap().to_owned()
-    };
+    let rendered = async |path: &str| render(&tools, format!("{origin}{path}")).await;
     // Chromium dumps plain text inside a `pre` element of its own.
     let plain = fixture(200, "text/plain", SENTENCE.into(), "");
     let text = render(&tools, plain).await;

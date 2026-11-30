@@ -12,8 +12,9 @@ const TABLE_WIDTH: usize = 100;
 const UNWRAPPED: usize = usize::MAX / 2;
 
 /// The bytes of links and bases that one page may spend on resolving. A page chooses
-/// both its base and how many links repeat it, and a page of text this long is far past
-/// what is returned.
+/// both its base and how many links repeat it, so this bounds the text that resolving
+/// adds. Any part of the text can be read, so links past the budget are seen as
+/// written.
 const RESOLVE_BUDGET: usize = 2_000_000;
 
 /// Converts `html`, resolving its links as a browser showing it at `page_url` would.

@@ -223,10 +223,7 @@ async fn a_browser_setting_that_is_not_unicode_is_refused() {
 async fn rendered_targets(tools: &WebTools, dir: &Path, html: &str) -> Vec<String> {
     std::fs::write(dir.join("browser.page"), html).unwrap();
     let text = render(tools, "https://requested.test/dir/page?x=1".into()).await;
-    let result: serde_json::Value = serde_json::from_str(&text).unwrap();
-    let content = result["content"].as_str().unwrap();
-    content
-        .lines()
+    text.lines()
         .filter_map(|line| line.strip_prefix('[')?.split_once("]: "))
         .map(|(_, target)| target.to_owned())
         .collect()
@@ -301,4 +298,53 @@ async fn a_rendered_page_resolves_links_only_against_an_absolute_base() {
         ];
         assert_eq!(found, expected, "{head}");
     }
+}
+
+#[tokio::test]
+async fn a_rendered_page_is_read_in_windows() {
+    let Some(dir) = child_directory() else {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "a_rendered_page_is_read_in_windows";
+        // Prints the file beside it, and counts how often it ran.
+        let browser = fake_browser(
+            dir.path(),
+            "echo run >> \"$0.runs\"\nexec /bin/cat \"$0.page\"",
+        );
+        let browser = [("SCUTTLE_MCP_BROWSER", OsStr::new(&browser))];
+        return assert_passed(&rerun(name, dir.path(), &browser));
+    };
+    let html = "<p>\u{e9}\u{6f22}\u{1f980} <a href=\"/relative\">one</a></p><p>two three four</p>";
+    std::fs::write(dir.join("browser.page"), html).unwrap();
+    let tools = web("http://127.0.0.1:1");
+    let window = |start, max_length| FetchArgs {
+        render_js: Some(true),
+        start_index: Some(start),
+        max_length: Some(max_length),
+        ..fetch("https://requested.test/")
+    };
+    let whole = tools.fetch(window(0, MAX_LENGTH)).await.unwrap();
+    let whole = page_text(&whole);
+    assert_eq!(whole, crate::html::to_text(html.as_bytes(), None).unwrap());
+    let (mut joined, mut start, mut calls) = (String::new(), 0, 1);
+    loop {
+        let blocks = tools.fetch(window(start, 8)).await.unwrap();
+        calls += 1;
+        joined.push_str(&page_text(&blocks));
+        let found = description(&blocks);
+        assert_eq!(found["kind"], "rendered_html");
+        assert_eq!(found["total_chars"], whole.chars().count());
+        match found["next_index"].as_u64() {
+            Some(next) => start = next as usize,
+            None => break,
+        }
+        assert!(calls < 20, "no end");
+    }
+    assert_eq!(joined, whole);
+    let past = whole.chars().count();
+    let error = tools.fetch(window(past, 8)).await.unwrap_err();
+    assert!(error.starts_with(&format!("start_index {past} is past the end")));
+    // Nothing is kept between calls, and a bad value starts no browser.
+    assert!(tools.fetch(window(0, 0)).await.is_err());
+    let runs = std::fs::read_to_string(dir.join("browser.runs")).unwrap();
+    assert_eq!(runs.lines().count(), calls + 1);
 }
