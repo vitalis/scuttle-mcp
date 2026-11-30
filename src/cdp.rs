@@ -3,6 +3,9 @@
 //! into one outcome. It starts no process and reads no clock: its caller passes in
 //! each message and the time since the render began, and writes out what it returns.
 //!
+//! The client is written by hand because it talks over a pipe: the crates that were
+//! considered need a network debugging port.
+//!
 //! The browser shows hostile pages. What it reports is bounded here and kept in state
 //! that does not grow with the number of events.
 

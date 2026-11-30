@@ -44,7 +44,8 @@ const PDF_LIMITS: Limits = Limits {
 const BROWSER_TIME: Duration = Duration::from_secs(30);
 /// The browser's switches. The supervisor adds the profile, the DevTools pipe and the
 /// first page, and `proxy::browser_args` sends the traffic to the proxy. The sandbox
-/// stays on and no DevTools port is opened.
+/// stays on and no DevTools port is opened. Chromium's automatic HTTPS upgrade is left on
+/// by choice, so an `http` page can end up on `https`.
 const BROWSER_FLAGS: [&str; 7] = [
     "--headless=new",
     "--disable-gpu",

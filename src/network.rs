@@ -195,7 +195,9 @@ pub async fn resolve_public(
 }
 
 /// Lookups block a thread and cannot be stopped, so their number is bounded: this many
-/// for direct fetches, and as many again for all renders together.
+/// for direct fetches, and as many again for all renders together. reqwest's hickory
+/// resolver is not used: it falls back to Google's DNS if it can't read the system's
+/// settings, and it may not resolve every name that the system does.
 const DIRECT_LOOKUPS: usize = 8;
 const RENDER_LOOKUPS: usize = 8;
 /// The most that one render's proxy runs at once, so that two renders fit.

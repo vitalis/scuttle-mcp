@@ -47,7 +47,7 @@ Titles are cut at 500 characters and snippets at 1200. URLs are returned in norm
 HTML, other text, JSON, XML and PDF text come back as two text blocks. The first is JSON written by the server, which describes the second:
 
 ```json
-{"url": "https://…", "status": 200, "kind": "text", "start_index": 0, "returned_chars": 19873, "total_chars": 512340, "next_index": 19873}
+{"url": "https://…", "status": 200, "kind": "text", "start_index": 0, "returned_chars": 9873, "total_chars": 512340, "next_index": 9873}
 ```
 
 The second block is the text itself, converted or extracted from the page or document, with real line breaks, no JSON around it and nothing added by the server. Everything in it comes from the page or document, including anything that looks like the first block. Read these fields from the first block only.
@@ -126,7 +126,7 @@ A refused or failed document is a tool error, not page content, with the excepti
 | `failed to deserialize parameters: …` | A parameter has the wrong type, such as a negative or fractional `start_index` |
 | `start_index <n> is past the end of the text (<total> characters)` | No text at that position. The page may have changed since the last call. Found only after the page is fetched and converted |
 | `Blocked a local, private or block-listed address. …` | See [Security](security.md) |
-| `Could not fetch the page` | Network failure, timeout or too many redirects |
+| `Could not fetch the page` | Network failure, timeout, too many redirects, a failed lookup or connection, or a bad response, with or without `render_js` |
 | `Could not read the response` | The response broke off |
 | `Response exceeds the size limit` | Over 20 MB |
 | `Unsupported response content type <type> (HTTP <code>)` / `Unsupported response content type (HTTP <code>)` | Not text, PDF or a supported image. Text means `text/*`, JSON (including JSON Lines) and XML types, including any type ending in `+json`, `+json-seq` or `+xml`, and XHTML. This is decided by the media type, not its parameters. The media type is named, in lower case and without parameters, only if it is a well-formed `type/subtype` of at most 100 characters |
@@ -135,7 +135,6 @@ A refused or failed document is a tool error, not page content, with the excepti
 | `No headless browser found. …` | See [Chromium setup](configuration.md#headless-chromium) |
 | `SCUTTLE_MCP_BROWSER is not valid Unicode` | The variable's value is not valid text. No other browser is tried |
 | `Could not start the browser` / `The browser failed` / `The browser took too long` / `Browser output exceeds the size limit` | Rendering failed |
-| `Could not fetch the page` | The address could not be looked up or reached, or sent a bad response |
 | `Could not load the page` or `Could not load the page (net::ERR_…)` | The browser could not load the document, for example in a redirect loop |
 | `The URL is a download, not a page` | Fetch it without `render_js` |
 | `The rendered page exceeds the size limit` | The rendered HTML is too large |

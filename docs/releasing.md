@@ -10,18 +10,18 @@ On a pull request, or a dispatch on a branch, it stops after `installer-e2e`. No
 
 **Never** move, delete or re-push a release tag. Never delete a published release (its tag name can never be used again) or replace its files. Fix a bad version with a new version.
 
-**GitHub's side of this first ran for v0.1.0** ([run 46297274252](https://github.com/vitalis/scuttle-mcp/actions/runs/46297274252), 2026-11-29): the draft, approval, attestation, immutability and verification steps passed. The crates.io and MCP Registry jobs have not run. Local tests use a fake `gh`.
+**GitHub's side of this first ran for v0.1.0** ([run 46297274252](https://github.com/vitalis/scuttle-mcp/actions/runs/46297274252), 2026-11-29): the draft, approval, attestation, immutability and verification steps passed. v0.1.0, v0.1.1, v0.1.2, v0.2.0 and v0.3.0 are released and immutable; the latest, v0.3.0, was published on 2026-11-30 ([run 46355494137](https://github.com/vitalis/scuttle-mcp/actions/runs/46355494137)). The crates.io and MCP Registry jobs have never run. Local tests use a fake `gh`.
 
 ## Repository settings
 
-Needed once, after the repository is public and before the first tag. The names of the settings in GitHub's pages may differ.
+**Done:** the repository is public, these are configured, and `check-settings.sh` passed before v0.3.0 was tagged. Keep them so. The names of the settings in GitHub's pages may differ.
 
 1. **Release immutability:** on.
 2. **Tag ruleset 1**, active, for tags matching `v*`: restrict creations. Bypass list: the repository admin role only.
 3. **Tag ruleset 2**, active, for tags matching `v*`: restrict updates, restrict deletions and block force pushes. **Empty bypass list.** A bypass covers a whole ruleset, so these rules can't share ruleset 1.
 4. **Environment `release`:** the only required reviewer is the repository owner; "prevent self-review" is off; "allow administrators to bypass configured protection rules" is off; deployment branches and tags are "selected", with one **tag** rule, `v*`, and nothing else.
 
-`sh scripts/release/check-settings.sh` checks all four. While no release is published, it also checks that the two variables below are unset. A setting that it can't read, or that GitHub's answer leaves out, whether administrators can bypass included, fails it. It only reads, and needs `gh` signed in with admin access. Save the output of its first passing run here:
+`sh scripts/release/check-settings.sh` checks all four. While no release is published, it also checks that the two variables below are unset. A setting that it can't read, or that GitHub's answer leaves out, whether administrators can bypass included, fails it. It only reads, and needs `gh` signed in with admin access. Its first passing run, before any release, printed the lines below. Now that a release exists, the variables line reads `ok publishing-variables: not the first release, so they may be set`.
 
 ```text
 check-settings: ok immutable-releases: on
@@ -36,16 +36,16 @@ check-settings: ok publishing-variables: unset, as the first release needs
 check-settings: ok, vitalis/scuttle-mcp is ready for a release tag
 ```
 
-The workflow also reads two repository variables. Leave each unset until its channel is set up, below:
+The workflow also reads two repository variables. Leave each unset until its channel is set up, below. Both are unset now.
 
 | Variable | `true` turns on |
 |---|---|
 | `CRATES_TRUSTED_PUBLISHING` | `publish-crate` |
 | `MCP_REGISTRY_ENABLED` | `publish-registry` |
 
-## Before the first release
+## Dry run
 
-The repository must be public, CI green and the planned hardening done. Then start a dry run (`gh workflow run release.yml --ref BRANCH`) on the release-prep branch of step 1 below, or on `main` if its changes are there already. For v0.1.0, a dry run on `main` passed on 2026-11-29 ([run 46289860279](https://github.com/vitalis/scuttle-mcp/actions/runs/46289860279), commit `a507230`).
+Before a release, you can start a dry run (`gh workflow run release.yml --ref BRANCH`) on the release-prep branch of step 1 below, or on `main` if its changes are there already. For v0.1.0, a dry run on `main` passed on 2026-11-29 ([run 46289860279](https://github.com/vitalis/scuttle-mcp/actions/runs/46289860279), commit `a507230`).
 
 `plan` also checks the install command in `README.md` and `docs/install.md`. A dry run stops there if either is missing or wrong.
 
@@ -68,7 +68,7 @@ The release scripts' own tests (`mise run test:release-tooling`) run in CI on ma
 They can't catch:
 
 - **What a step runs.** The pinned values hold the command, not what is behind it: the scripts in `scripts/release/` and `tests/installer/`, `mise.toml` and the tools it installs, the code and build scripts that `cargo` compiles, `server.json`, or an action's code at its pinned commit. Review changes to those as changes to the release.
-- **Other steps.** The steps of `plan`, `build`, `assemble`, `installer-e2e` and the jobs of `test.yml` are not pinned. These jobs can't write or sign, but they make the files you are asked to approve, and `plan` decides whether the release counts as already published.
+- **Other steps.** The steps of `plan`, `build`, `assemble`, `installer-e2e` and the jobs of `test.yml` are not pinned. These jobs can't write or sign, but they make the files you are asked to approve, and `plan` decides whether the release counts as already published. For the `test` job, `workflows.jq` does check its suites, its check commands and their conditions, and its browser steps.
 - **Other workflow files.** A new file in `.github/workflows/` is not looked at.
 - **A change to the tests with the workflow.** Whoever can change `release.yml` can change `pinned-jobs.yml` and the checks in the same commit, and a tag runs the files at that tag. The tests make a change visible in review; they don't stop an author who means it.
 - **GitHub itself:** the repository settings, and how GitHub reads the workflow.
@@ -81,7 +81,7 @@ They can't catch:
 - Add a `## X.Y.Z` section to `CHANGELOG.md`. It becomes the release notes. If an earlier tag was never released, say so.
 - Change every versioned URL and command in `README.md` and `docs/install.md`.
 
-The tagged README names download URLs that don't work until the release is published, so push the tag straight after this commit merges. For v0.1.0, the README's install instructions and `docs/install.md` are on `main` already, so their download URLs don't work until it is published.
+The tagged README names download URLs that don't work until the release is published, so push the tag straight after this commit merges.
 
 ### 2. Checks
 
@@ -138,7 +138,7 @@ Before it publishes, `publish-release` runs `gh attestation verify` on the run's
 
 ### 5. Verify as a user
 
-They need a published release. Run them all and fix any wrong text on `main`. For v0.1.0, on one Mac with a temporary home directory, these passed: the one-line install and a reinstall, `--version`, `--dir` through the pipe, `--uninstall`, the checks of the downloads and the attestations, and `xattr -l` (no quarantine attribute). The installed server answered over stdio and fetched a page, but reported the wrong name and version (fixed in 0.1.1). Not run yet: a clean user account, the Claude Code connection and a `render_js` fetch.
+They need a published release. Run them all and fix any wrong text on `main`. For v0.1.0, on one Mac with a temporary home directory, these passed: the one-line install and a reinstall, `--version`, `--dir` through the pipe, `--uninstall`, the checks of the downloads and the attestations, and `xattr -l` (no quarantine attribute). The installed server answered over stdio and fetched a page, but reported the wrong name and version (fixed in 0.1.1). For v0.3.0, on the maintainer's Mac, the release and attestation checks passed, the published installer replaced an earlier copy, and `claude mcp list` showed the server connected. Not run for v0.3.0: a clean user account, a `render_js` fetch with the installed release, `--dir`, `--uninstall` and `xattr -l`.
 
 - both install paths in the README, on a clean macOS user account: the install goes to `~/.local/bin` without `sudo`;
 - `claude mcp add --scope user scuttle -- "$HOME/.local/bin/scuttle-mcp"`, then `claude mcp list` shows it connected, and a `render_js` fetch works after the documented Chromium step;
@@ -148,6 +148,8 @@ They need a published release. Run them all and fix any wrong text on `main`. Fo
 - the links to the release page, and to the documentation at the tag that the installer prints.
 
 ## First crates.io publish
+
+**Pending.** None of this has been done. On 2026-11-30 the maintainer decided not to publish to crates.io for now. Treat publishing as permanent: a version can be yanked but not replaced, and crates.io's policy allows deleting a whole crate only under conditions.
 
 crates.io needs the first publish by hand. Building a package runs the build script of every dependency, so build it first, while there is no token to take. From a clean checkout of the published tag, with `CARGO_REGISTRY_TOKEN` unset and no stored `cargo login`:
 
@@ -166,6 +168,8 @@ Only now that the crate name is ours, add on `main` a "From crates.io" section t
 Never run a plain `cargo package` or `cargo publish --dry-run` here: with the shared target directory, Cargo can then take the packaged copy's build for the working tree's and silently skip rebuilding after edits. `release:check` uses `--target-dir target/publish-check`.
 
 ## MCP Registry
+
+**Pending:** it needs the crate.
 
 After the crate is on crates.io (the registry checks its README for the `mcp-name:` line):
 
@@ -206,3 +210,12 @@ A new run on a published tag leaves the release alone. It builds and tests, but 
 | Wrong install or verify text | Published | Fix the docs on `main`. The release stays |
 
 Never automated: deleting a release, moving or deleting a tag, `cargo yank`, or changing a registry entry's status. After a replacement is out, the maintainer may yank the crate, mark the registry version deprecated, and edit the old release notes to point at the new one.
+
+## Why it is built this way
+
+- **Fixed rules:** nothing is published through npm, Chromium is never bundled or downloaded by the server, and notarization is put off.
+- **Own workflow and installer:** cargo-dist was rejected after a trial: zizmor reported high findings, it piped unverified installers, and its installer skipped verification. release-plz and release-please are not needed for rare releases bumped by hand.
+- **No cosign or minisign signatures:** they would be a second trust root. GitHub's attestations are free for public repositories.
+- **One workflow for every channel:** with one workflow per channel, each would need its own tag checks, and the order of the steps that can't be undone would be implicit.
+- **No rehearsal repository:** the maintainer rejected one, so GitHub's side first ran on the real v0.1.0.
+- **Not chosen:** homebrew/core needs notability; a container image needs a fresh security review; cross-compiling with zigbuild or cross risks the `aws-lc-sys` toolchain; x86_64 macOS is untested hardware.

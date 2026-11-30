@@ -26,7 +26,7 @@ The installer:
 - never uses `sudo`, refuses to run as root, and never edits shell profiles. If the directory is not on your `PATH`, it says so;
 - does not download Chromium. Only `render_js` needs it: see [headless Chromium](configuration.md#headless-chromium).
 
-It needs `curl`, `tar`, `mktemp`, `uname` and either `sha256sum` or `shasum`. Uninstalling needs `grep` and `od`.
+It needs `id`, `curl`, `tar`, `mktemp`, `uname` and either `sha256sum` or `shasum`. Uninstalling needs `id`, `grep` and `od`.
 
 Then add the server to your MCP client by its absolute path. For Claude Code:
 

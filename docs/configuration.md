@@ -19,19 +19,19 @@ Web search connects to `SCUTTLE_MCP_SEARCH_URL` directly. It ignores `HTTP_PROXY
 
 ### Claude Code
 
-Run from the repository directory after `cargo build --release`:
+After [installing](install.md) with the installer:
 
 ```sh
-claude mcp add scuttle -- "$PWD/target/release/scuttle-mcp"
+claude mcp add --scope user scuttle -- "$HOME/.local/bin/scuttle-mcp"
 ```
 
 To set a variable, put `-e` after the server name:
 
 ```sh
-claude mcp add scuttle -e SCUTTLE_MCP_SEARCH_URL=http://127.0.0.1:18888/search -- "$PWD/target/release/scuttle-mcp"
+claude mcp add --scope user scuttle -e SCUTTLE_MCP_SEARCH_URL=http://127.0.0.1:18888/search -- "$HOME/.local/bin/scuttle-mcp"
 ```
 
-Use one of these commands, not both. To change an existing entry, run `claude mcp remove scuttle` first.
+Use one of these commands, not both. To change an existing entry, run `claude mcp remove scuttle` first. For a source build or another install directory, use that executable's absolute path.
 
 ### Other clients
 
@@ -41,7 +41,7 @@ Many clients accept a JSON entry like this one. Replace the path. Only Claude Co
 {
   "mcpServers": {
     "scuttle": {
-      "command": "/absolute/path/to/scuttle-mcp/target/release/scuttle-mcp",
+      "command": "/Users/you/.local/bin/scuttle-mcp",
       "args": [],
       "env": {}
     }

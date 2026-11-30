@@ -3,7 +3,7 @@
 ## The server does not connect
 
 - Running the server by hand just waits for input. That is normal: stdout carries only protocol messages.
-- Use the absolute path to the executable, and rebuild with `cargo build --release` after changes.
+- Use the absolute path to the executable. If you build from source, rebuild with `cargo build --release --locked` after changes.
 - An invalid `SCUTTLE_MCP_SEARCH_URL`, `SCUTTLE_MCP_LOCAL_RENDER` or `SCUTTLE_MCP_BLOCK` stops the server at startup. The reason is printed to stderr.
 - Run `claude mcp list` to see Claude Code's connection status.
 

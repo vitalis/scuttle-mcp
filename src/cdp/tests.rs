@@ -304,7 +304,7 @@ fn commands_carry_their_fixed_parameters() {
     assert!(expression.contains(&format!("s.length>{MAX_BYTES}?{{length:s.length}}")));
 }
 
-/// The script that gate G3 ran on headless shell 1255, whole. A change needs new
+/// The script that was probed on headless shell 1255, whole. A change needs new
 /// probes.
 #[test]
 fn the_marker_scripts_are_exactly_these() {
@@ -1728,7 +1728,7 @@ macro_rules! recorded {
     };
 }
 
-/// The whole recording of gate G3's most important run, made with the final flow.
+/// The whole recording of a render that follows a page to another site, made with the final flow.
 #[test]
 fn the_recorded_cross_site_render_returns_the_followed_pages_marker_snapshot() {
     let mut browser =
