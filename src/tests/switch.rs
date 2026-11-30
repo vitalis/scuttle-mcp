@@ -400,6 +400,78 @@ mod shell {
         assert!(took >= Duration::from_millis(2500), "not busy: {took:?}");
     }
 
+    /// Tells the marker's snapshot from the plain one taken when page time ends: only
+    /// the first, ten seconds after the load, has the earlier change without the later.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs headless Chromium"]
+    async fn a_page_is_copied_ten_seconds_of_page_time_after_its_load() {
+        let (tools, _) = public_site(|path| match path {
+            "/moved" => (302, "Location: /page\r\n".into(), String::new()),
+            _ => html(
+                "<p>start</p><script>for(const s of [5,15])\
+                 setTimeout(()=>document.body.append('after'+s+'seconds '),s*1000)</script>",
+            ),
+        });
+        for path in ["page", "moved"] {
+            let blocks = render_call(&tools, &format!("{BASE}/{path}"))
+                .await
+                .unwrap();
+            let text = page_text(&blocks);
+            assert!(text.contains("after5seconds"), "{path}: {text}");
+            assert!(!text.contains("after15seconds"), "{path}: {text}");
+            assert_eq!(description(&blocks)["settled"], true, "{path}");
+        }
+    }
+
+    /// A change at five seconds of page time after the load, and one at fifteen.
+    const LATER: &str = "for(const s of [5,15])\
+        setTimeout(()=>document.body.append('after'+s+'seconds '),s*1000)";
+
+    /// The shell runs the marker only once a page runs script. Here the first script
+    /// is the handler of `load` itself, in an attribute, or there is none.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs headless Chromium"]
+    async fn a_page_that_runs_no_script_before_its_load_is_copied_the_same_way() {
+        let (tools, _) = public_site(|path| {
+            let onload = format!("<body onload=\"{LATER}\"><p>start</p>");
+            // What a page's own world does to itself must not move the copy: the
+            // marker's world is another one.
+            let hostile = format!(
+                "<body onload=\"document.body.append('seen:'+typeof globalThis.__scuttleSnapshot+' ');\
+                 Object.defineProperty(document,'readyState',{{get:()=>'loading'}});\
+                 AbortSignal.timeout=()=>new AbortController().signal;\
+                 for(let i=1;i<100;i++)clearTimeout(i);{LATER}\"><p>start</p>"
+            );
+            match path {
+                "/onload" => html(onload),
+                "/hostile" => html(hostile),
+                // A second document, which loads while page time is running.
+                "/followed" => html(
+                    "<body onload=\"setTimeout(()=>location.href='/onload',2000)\"><p>first</p>",
+                ),
+                "/none" => html("<p>start</p><script type='text/plain'>data</script>"),
+                "/moved" => (302, "Location: /none\r\n".into(), String::new()),
+                _ => html("<p>start</p><script></script>"),
+            }
+        });
+        let copied = async |path: &str| {
+            let blocks = render_call(&tools, &format!("{BASE}/{path}"))
+                .await
+                .unwrap();
+            assert_eq!(description(&blocks)["settled"], true, "{path}");
+            page_text(&blocks)
+        };
+        for path in ["onload", "hostile", "followed"] {
+            let text = copied(path).await;
+            assert!(text.contains("after5seconds"), "{path}: {text}");
+            assert!(!text.contains("after15seconds"), "{path}: {text}");
+        }
+        assert!(copied("hostile").await.contains("seen:undefined"));
+        for path in ["none", "empty-script", "moved"] {
+            assert!(copied(path).await.contains("start"), "{path}");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs headless Chromium"]
     async fn a_hash_router_settles_after_a_fragment_navigation() {

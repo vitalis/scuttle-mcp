@@ -292,7 +292,7 @@ fn commands_carry_their_fixed_parameters() {
     assert_eq!(
         marker,
         json!({"contextId": 7, "awaitPromise": true, "returnByValue": true,
-               "expression": "globalThis.__scuttleSnapshot||({missing:true})"})
+               "expression": COLLECT_MARKER})
     );
     let plain = params(Command::Evaluate {
         context: 7,
@@ -307,11 +307,18 @@ fn commands_carry_their_fixed_parameters() {
 /// The script that gate G3 ran on headless shell 1255, whole. A change needs new
 /// probes.
 #[test]
-fn the_marker_script_is_the_probed_one() {
-    let probed = r#"(()=>{if(window!==window.top)return;let resolve;globalThis.__scuttleSnapshot=new Promise(r=>resolve=r);addEventListener('load',e=>{if(!e.isTrusted||e.target!==document)return;AbortSignal.timeout(10000).addEventListener('abort',()=>{const s=(document.doctype?new XMLSerializer().serializeToString(document.doctype)+'\n':'')+(document.documentElement?document.documentElement.outerHTML:'');resolve(s.length>20000000?{length:s.length}:{html:s})})},{capture:true})})()"#;
-    assert_eq!(MARKER_SOURCE, probed);
-    // Its length limit is the server's.
-    assert!(probed.contains(&format!("s.length>{MAX_BYTES}?")));
+fn the_marker_scripts_are_exactly_these() {
+    // Fixed text, with no data from a page or a caller. Both take the copy the same
+    // way, after the same ten seconds.
+    let installed = r#"(()=>{if(window!==window.top)return;let resolve,armed=false;globalThis.__scuttleSnapshot=new Promise(r=>resolve=r);const arm=()=>{if(armed)return;armed=true;AbortSignal.timeout(10000).addEventListener('abort',()=>{const s=(document.doctype?new XMLSerializer().serializeToString(document.doctype)+'\n':'')+(document.documentElement?document.documentElement.outerHTML:'');resolve(s.length>20000000?{length:s.length}:{html:s})})};if(document.readyState==='complete')arm();addEventListener('load',e=>{if(!e.isTrusted||e.target!==document)return;arm()},{capture:true})})()"#;
+    assert_eq!(MARKER_SOURCE, installed);
+    // For a document in which the shell did not run the installed one.
+    let collected = r#"globalThis.__scuttleSnapshot||(globalThis.__scuttleSnapshot=new Promise(resolve=>AbortSignal.timeout(10000).addEventListener('abort',()=>{const s=(document.doctype?new XMLSerializer().serializeToString(document.doctype)+'\n':'')+(document.documentElement?document.documentElement.outerHTML:'');resolve(s.length>20000000?{length:s.length}:{html:s})})))"#;
+    assert_eq!(COLLECT_MARKER, collected);
+    // Their length limit is the server's.
+    for script in [installed, collected] {
+        assert!(script.contains(&format!("s.length>{MAX_BYTES}?")));
+    }
 }
 
 // ------------------------------------------------------------------ the machine
@@ -1600,6 +1607,62 @@ fn at_the_deadline_a_loaded_page_with_no_snapshot_is_snapshotted() {
     browser.tick(ms(26_000));
     browser.plain(json!({"html": "late"}));
     assert_eq!(*browser.outcome(), page(URL, "late", false));
+}
+
+/// A page whose time has ended with no marker, so that a plain snapshot has been asked
+/// for and its world made, as for a large page whose reply is still on its way.
+fn awaiting_a_plain_value(mut browser: Browser) -> (Browser, u64) {
+    let evaluate = browser.marker();
+    browser.value(evaluate, json!({"missing": true}));
+    browser.expire();
+    let world = browser.last("Page.createIsolatedWorld");
+    browser.reply(world.id, json!({"executionContextId": 9}));
+    let value = browser.last("Runtime.evaluate").id;
+    (browser, value)
+}
+
+#[test]
+fn a_plain_snapshot_has_until_the_end_of_the_wrap_up() {
+    let (mut browser, value) = awaiting_a_plain_value(Browser::first(URL));
+    for at in [2_000, 10_000, 25_000, 27_999] {
+        browser.tick(ms(at));
+        browser.undecided();
+    }
+    browser.value(value, json!({"html": "slow"}));
+    assert_eq!(*browser.outcome(), page(URL, "slow", false));
+
+    // Before the deadline, a slow one is as settled as a quick one.
+    let (mut browser, value) = awaiting_a_plain_value(Browser::first(URL));
+    browser.tick(ms(20_000));
+    browser.value(value, json!({"html": "slow"}));
+    assert_eq!(*browser.outcome(), page(URL, "slow", true));
+
+    // Its world may be as slow, and the two commands share the one end.
+    let mut browser = Browser::first(URL);
+    let evaluate = browser.marker();
+    browser.value(evaluate, json!({"missing": true}));
+    browser.expire();
+    browser.tick(ms(27_999));
+    browser.undecided();
+    browser.tick(ms(28_000));
+    assert_eq!(*browser.outcome(), Outcome::Stuck(Stuck::Unresponsive));
+}
+
+#[test]
+fn a_plain_snapshot_with_no_value_by_the_end_is_not_a_success() {
+    let (mut browser, _) = awaiting_a_plain_value(Browser::first(URL));
+    browser.tick(ms(28_000));
+    assert_eq!(*browser.outcome(), Outcome::Stuck(Stuck::Unresponsive));
+
+    let mut browser = Browser::first(URL);
+    browser.marked("x");
+    browser.arrive("L2", URL);
+    browser.load("L2");
+    let (mut browser, _) = awaiting_a_plain_value(browser);
+    browser.tick(ms(27_999));
+    browser.undecided();
+    browser.tick(ms(28_000));
+    assert_eq!(*browser.outcome(), page(URL, "x", false));
 }
 
 #[test]

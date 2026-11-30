@@ -221,20 +221,44 @@ macro_rules! serialize {
     };
 }
 
+/// Takes the copy ten seconds of page time from now, and gives it to `resolve`.
+/// `AbortSignal.timeout` is a timer that a page's `clearTimeout` cannot cancel.
+macro_rules! copy_later {
+    () => {
+        concat!(
+            "AbortSignal.timeout(10000).addEventListener('abort',()=>{const s=",
+            serialize!(),
+            ";resolve(s.length>20000000?{length:s.length}:{html:s})})"
+        )
+    };
+}
+
 /// Runs in every new document before its own scripts, in a world that the page cannot
 /// reach: ten seconds of page time after the main frame's `load`, it serializes the
-/// document into a promise. Exactly the script that gate G3 probed on headless shell
-/// 1255; `AbortSignal.timeout` is a timer that a page's `clearTimeout` cannot cancel.
+/// document into a promise.
+///
+/// The shell runs it only once a document runs script. Where the first to run is the
+/// handler of `load` in an attribute, `load` has already been sent, and the state then
+/// is `complete`: the ten seconds start at once. They start only once.
 const MARKER_SOURCE: &str = concat!(
-    "(()=>{if(window!==window.top)return;let resolve;",
+    "(()=>{if(window!==window.top)return;let resolve,armed=false;",
     "globalThis.__scuttleSnapshot=new Promise(r=>resolve=r);",
-    "addEventListener('load',e=>{if(!e.isTrusted||e.target!==document)return;",
-    "AbortSignal.timeout(10000).addEventListener('abort',()=>{const s=",
-    serialize!(),
-    ";resolve(s.length>20000000?{length:s.length}:{html:s})})},{capture:true})})()",
+    "const arm=()=>{if(armed)return;armed=true;",
+    copy_later!(),
+    "};if(document.readyState==='complete')arm();",
+    "addEventListener('load',e=>{if(!e.isTrusted||e.target!==document)return;arm()},",
+    "{capture:true})})()",
 );
 
-const COLLECT_MARKER: &str = "globalThis.__scuttleSnapshot||({missing:true})";
+/// Collects the installed script's copy. In a document that has run no script, there
+/// is none, and the ten seconds start here, at its `load`. Page time may be running by
+/// then: if it ends before they start, they never do, and the copy is the plain snapshot,
+/// which for a document that runs no script differs in nothing a script could change.
+const COLLECT_MARKER: &str = concat!(
+    "globalThis.__scuttleSnapshot||(globalThis.__scuttleSnapshot=new Promise(resolve=>",
+    copy_later!(),
+    "))",
+);
 
 const SNAPSHOT: &str = concat!(
     "(()=>{const s=",
@@ -681,6 +705,10 @@ fn redact(url: String) -> String {
 const GRANT_MS: u32 = 30_000;
 /// How long most commands may go unanswered.
 const COMMAND_TIME: Duration = Duration::from_secs(2);
+/// When the wrap-up ends, which is when a plain snapshot, world and value together,
+/// must have come. A large page can take seconds to be copied and sent, and a busy one
+/// to answer, so it has no shorter limit. The supervisor's own deadline is 2 s later.
+const WRAP_UP_END: Duration = DEADLINE.saturating_add(Duration::from_secs(3));
 /// When a first page that has not loaded is used as it is, or given up.
 const LOAD_CUTOFF: Duration = Duration::from_secs(15);
 /// When all waiting for the page ends. What follows takes at most three seconds.
@@ -1459,7 +1487,7 @@ impl Render {
                 frame: &frame,
                 marker: false,
             };
-            self.ask(command, Purpose::PlainWorld(number), self.soon());
+            self.ask(command, Purpose::PlainWorld(number), Some(WRAP_UP_END));
         }
     }
 
