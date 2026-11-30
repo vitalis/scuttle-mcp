@@ -15,6 +15,16 @@ There is no setting for direct local fetches or for other private-network addres
 
 If a public site is blocked, check what its name resolves to and compare it with `SCUTTLE_MCP_BLOCK`. A VPN, corporate DNS, ad blocker or NAT64 network can return private or reserved addresses.
 
+With `render_js`, this is an error when the requested page, or one it navigates to, is refused. Refused subresources only raise `blocked_requests`.
+
+## A rendered page is marked unsettled or did not stay still
+
+A limit ended the render before the page settled, for example because it kept reloading, navigating or opening dialogs, or because its scripts kept the browser too busy to answer. With `settled: false`, the copy may be incomplete or out of date. If no copy could be had, the call fails. Try without `render_js`.
+
+## A heavy page renders incompletely or fails with too many requests
+
+Each render may make at most 1,000 requests and tunnels, and later ones are refused. A heavy page, such as an unbundled development server that loads each module separately, can reach this. Scripts or other files then fail to load, so content can be missing even if the call succeeds; refused requests count in `blocked_requests`. If a navigation is refused this way, the call fails with `The page made too many requests to render`. Render a bundled or production build instead, if you can.
+
 ## Fetching fails behind a proxy
 
 Direct requests ignore proxy settings. See [network side effects](security.md#network-side-effects).

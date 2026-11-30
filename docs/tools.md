@@ -54,14 +54,17 @@ The second block is the text itself, converted or extracted from the page or doc
 
 | Field | Meaning |
 |---|---|
-| `url` | Final URL after redirects. For rendered pages, the requested URL. |
-| `status` | HTTP status, or `null` for rendered pages |
+| `url` | Final URL after redirects. For a rendered page, the URL the browser ended up at, which can differ through redirects, later navigations or the page's own history changes, and can be `https` for an `http` request. If a rendered page's URL is over 4096 bytes, this is only its origin followed by `/` (for `http` and `https`) or only its scheme followed by `:`, and `url_shortened` is `true` |
+| `url_shortened` | Present, and `true`, only when a rendered page's `url` was shortened |
+| `status` | HTTP status. `null` for a rendered document that no response made |
 | `kind` | `text`, `pdf` or `rendered_html` |
 | `start_index` | Where this window starts |
 | `returned_chars` | Characters in the second block |
 | `total_chars` | Characters in the whole text, as converted for this call |
 | `next_index` | Where the next window starts, or `null` if this window reaches the end |
-| `note` | Present only for a PDF without extractable text: it says to use `pdf_page`. There is no OCR |
+| `note` | Present for a PDF without extractable text, where it says to use `pdf_page` (there is no OCR), and for a rendered page with `settled: false` |
+| `settled` | Rendered pages only. `false` if a limit ended the render before the page settled; the copy may be incomplete or out of date, and `note` says so |
+| `blocked_requests` | Rendered pages only. How many of the render's requests the proxy refused by its own rules (blocked address, bad request, request limit). Failed lookups and connections are not counted. Hosts are not named |
 
 If there is no text, `total_chars` is 0 and there is **no second block**.
 
@@ -94,13 +97,11 @@ A page with any table, including one used only for layout, is wrapped at 100 col
 
 Link targets are listed as numbered footnotes at the end of the text, so on a long page they are in its last windows. The server does not wrap them on either kind of page, but a carriage return or a line separator (U+2028) in a link that is not normalized or resolved can still break its footnote.
 
-For pages that are not rendered, relative links are made absolute against the page's first `<base href>`, ignoring any inside `<noscript>`, or else against the final URL after redirects.
-
-For rendered pages, the final URL is not available. Relative links are made absolute only if that first `<base href>` is itself absolute, such as `https://example.com/docs/`. A relative or protocol-relative base (`docs/`, `//example.com/`), an `http` or `https` base without `//`, and a base that cannot carry relative paths (such as `mailto:`, `data:` or `javascript:`) do not count. Without an absolute base, every link is printed as written.
+Relative links are made absolute against the page's first `<base href>`, ignoring any inside `<noscript>`, or else against the final URL after redirects. This is the same for rendered pages.
 
 A link target that is printed as written has any line feed shown as a space, whether or not links are being resolved. Where links are being resolved, absolute links, including `mailto:`, `javascript:` and `data:` links, are printed that way. The exception is that `http` and `https` links containing spaces or control characters are normalized.
 
-A link stays as written if it cannot be resolved, or if it or its result is over 4096 bytes. All links stay as written if the base is over 4096 bytes. For pages that are not rendered, this also applies if the page's URL is over 4096 bytes. Each page has 2,000,000 bytes for resolving or normalizing links, counting the base and the link on each attempt; later links stay as written.
+A link stays as written if it cannot be resolved, or if it or its result is over 4096 bytes. All links stay as written if the base is over 4096 bytes. This also applies if the page's URL is over 4096 bytes. Each page has 2,000,000 bytes for resolving or normalizing links, counting the base and the link on each attempt; later links stay as written.
 
 ### Image output
 
@@ -108,13 +109,13 @@ PNG, JPEG, GIF and WebP are recognized from their first bytes. The result has a 
 
 ### Rendered pages
 
-With `render_js: true`, Chromium loads the page and the server converts the resulting HTML to text. The HTTP status and final redirected URL are not available, so relative links are made absolute only if the page has an absolute `<base href>`; otherwise they are left as written. See [HTML as text](#html-as-text). Chromium gets a 10-second virtual time budget. Pages that need clicks or a sign-in will not work. Each call renders the page again, including each window of a long page; see [Reading long text](#reading-long-text).
+With `render_js: true`, headless Chromium loads the page and the server converts the resulting HTML to text. A snapshot is taken 10 seconds of the page's own (virtual) time after it loads. The server then follows further navigations for another 20 seconds of page time, 30 seconds after each document's load; later ones are not followed. A render ends after at most 10 documents or about 25 seconds of real time, within the 30-second limit. If a limit ends the render before the page settles, you may get an earlier copy, or one taken before the page finished, with `settled: false` and a note; if no copy can be had, the call fails. At most 20 dialogs are handled; the next one ends the render. If the first document has not finished loading about 15 seconds into the render but its HTML has been parsed, rendering goes on as if it had loaded. Such a result can have `settled: true` although images, scripts or other resources never finished. If its HTML has not been parsed by then, the call fails with `The browser took too long`. If the requested page, or a navigation that is followed, is refused or fails, the call is an error, not page text. Refused images, frames and other subresources do not fail the call; they are counted in `blocked_requests`. A render may make at most 1,000 requests and tunnels; later ones are refused. Pages that need clicks or a sign-in will not work. Each call renders the page again, including each window of a long page; see [Reading long text](#reading-long-text).
 
 Every render goes through a filtering proxy. It serves at most 64 connections at once, drops a request header not completed within 10 seconds, and tries at most 8 addresses for a name. Some replies that a browser may accept, such as a status line with two spaces, `ICY` or HTTP/0.9, come back as a 502. The proxy handles one plain-HTTP request per connection and does not relay plain-HTTP connection upgrades. WebSockets go through a tunnel to a checked address. A browser rule is meant to stop WebRTC in a rendered page from resolving hostnames; this was tested with `localhost` only.
 
 With `SCUTTLE_MCP_LOCAL_RENDER=1`, a `localhost`, `127.0.0.1` or `[::1]` URL can be rendered; without it, the call is refused. Such a page can load **only** from those three hosts, so public scripts, fonts and APIs are blocked. See [Security](security.md#rendering-local-pages).
 
-If the browser's request is blocked, for example because a hostname resolves to a private or block-listed address, the block message may come back as page content instead of an error. The proxy answers a failed or timed-out hostname lookup with `Could not fetch the page`. For a plain-HTTP request, that may come back as page content in the same way.
+A refused or failed document is a tool error, not page content, with the exceptions in [Security](security.md). Refused subresources do not fail the call. A failed or timed-out hostname lookup for the page gives `Could not fetch the page`.
 
 ### Errors
 
@@ -134,6 +135,12 @@ If the browser's request is blocked, for example because a hostname resolves to 
 | `No headless browser found. …` | See [Chromium setup](configuration.md#headless-chromium) |
 | `SCUTTLE_MCP_BROWSER is not valid Unicode` | The variable's value is not valid text. No other browser is tried |
 | `Could not start the browser` / `The browser failed` / `The browser took too long` / `Browser output exceeds the size limit` | Rendering failed |
+| `Could not fetch the page` | The address could not be looked up or reached, or sent a bad response |
+| `Could not load the page` or `Could not load the page (net::ERR_…)` | The browser could not load the document, for example in a redirect loop |
+| `The URL is a download, not a page` | Fetch it without `render_js` |
+| `The rendered page exceeds the size limit` | The rendered HTML is too large |
+| `The page did not stay still long enough to render (it kept reloading / it kept opening dialogs / it stopped responding)` | No copy of the page could be taken. `stopped responding` means the browser did not answer in time, for example because the page's scripts kept it busy until the render's deadline, about 25 seconds in. A page that is busy for only a few seconds after loading can still render |
+| `The page made too many requests to render` | A navigation came after the 1,000-request cap |
 | `Could not start the browser filtering proxy` | The local proxy could not start |
 | `The request was cancelled` | The client cancelled the call |
 | `Too many requests are waiting` | 8 requests are in progress and 32 more are waiting; try again later |

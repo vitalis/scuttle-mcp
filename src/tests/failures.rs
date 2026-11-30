@@ -188,6 +188,11 @@ fn supervise(temporary: &Path, browser: &str) -> (Option<i32>, String) {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    // Not waited on: a supervisor that could not start closes the pipe unread.
+    let _ = std::io::Write::write_all(
+        supervisor.stdin.as_mut().unwrap(),
+        b"https://example.org/\n",
+    );
     let status = ended(&mut supervisor);
     let mut warnings = String::new();
     supervisor

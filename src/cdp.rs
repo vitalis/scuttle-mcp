@@ -1301,9 +1301,12 @@ impl Render {
             frame: &frame,
             marker: true,
         };
-        self.ask(command, Purpose::MarkerWorld(number), self.soon());
+        // Neither this nor the grant has a reply limit of its own: they are sent as the
+        // page loads, when its own scripts may hold its thread for seconds. The deadline
+        // bounds the wait.
+        self.ask(command, Purpose::MarkerWorld(number), None);
         if !std::mem::replace(&mut self.granted, true) {
-            self.ask(Command::GrantVirtualTime, Purpose::Grant, self.soon());
+            self.ask(Command::GrantVirtualTime, Purpose::Grant, None);
         }
     }
 

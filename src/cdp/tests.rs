@@ -1460,22 +1460,64 @@ fn popups_are_closed_and_our_own_page_is_not() {
 
 #[test]
 fn a_command_left_unanswered_means_the_browser_is_unresponsive() {
-    // The marker's world, with and without an earlier snapshot to fall back on.
+    // A dialog's command, with and without an earlier snapshot to fall back on.
     let mut browser = Browser::first(URL);
-    let grant = browser.last("Emulation.setVirtualTimePolicy").id;
-    browser.reply(grant, json!({}));
+    browser.dialog("alert");
     browser.tick(ms(1_999));
     browser.undecided();
     browser.tick(ms(2_000));
     assert_eq!(*browser.outcome(), Outcome::Stuck(Stuck::Unresponsive));
 
     let mut browser = Browser::first(URL);
-    let grant = browser.last("Emulation.setVirtualTimePolicy").id;
-    browser.reply(grant, json!({}));
+    browser.marked("x");
+    browser.dialog("alert");
+    browser.tick(ms(2_000));
+    assert_eq!(*browser.outcome(), page(URL, "x", false));
+}
+
+/// A first page that has loaded, with neither its marker's world nor the grant
+/// answered, as from a page whose scripts hold its thread.
+fn loaded_and_silent() -> Browser {
+    let mut browser = Browser::navigating(URL);
+    browser.arrive("L1", URL);
+    browser.navigate_reply(json!({"frameId": "MAIN", "loaderId": "L1"}));
+    browser.load("L1");
+    browser
+}
+
+#[test]
+fn only_the_deadline_bounds_the_markers_world_and_the_grant() {
+    // Busy for good: the plain snapshot gets no answer either.
+    let mut browser = loaded_and_silent();
+    for at in [2_000, 10_000, 24_999, 25_000, 25_999] {
+        browser.tick(ms(at));
+        browser.undecided();
+    }
+    assert_eq!(browser.count("Page.createIsolatedWorld"), 1);
+    browser.tick(ms(26_000));
+    assert_eq!(browser.count("Page.createIsolatedWorld"), 2);
+    browser.tick(ms(27_999));
+    browser.undecided();
+    browser.tick(ms(28_000));
+    assert_eq!(*browser.outcome(), Outcome::Stuck(Stuck::Unresponsive));
+
+    // Free again at the deadline: the page is returned, but not as settled.
+    let mut browser = loaded_and_silent();
+    browser.tick(ms(25_000));
+    browser.tick(ms(26_000));
+    browser.plain(json!({"html": "late"}));
+    assert_eq!(*browser.outcome(), page(URL, "late", false));
+
+    // A followed page that stays silent leaves the earlier one, unsettled.
+    let mut browser = Browser::first(URL);
     browser.marked("x");
     browser.arrive("L2", URL);
     browser.load("L2");
-    browser.tick(ms(2_000));
+    for at in [2_000, 24_999, 25_000, 26_000, 27_999] {
+        browser.tick(ms(at));
+        browser.undecided();
+    }
+    browser.tick(ms(28_000));
     assert_eq!(*browser.outcome(), page(URL, "x", false));
 }
 

@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 /// Stands in for Chromium: fetches `$CANARY` through the proxy it was given, or
 /// directly if it was given none, and prints what it received.
-const BROWSER: &str = r#"#!/bin/sh
+const BROWSER: &str = r#"
 : > "${0%/*}/ran"
 proxy=
 for arg in "$@"; do
@@ -85,7 +85,8 @@ impl Server {
         });
         let dir = tempfile::tempdir().unwrap();
         let browser = dir.path().join("browser");
-        std::fs::write(&browser, BROWSER).unwrap();
+        std::fs::write(&browser, include_str!("support/page_browser.pl")).unwrap();
+        std::fs::write(dir.path().join("browser.sh"), BROWSER).unwrap();
         std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_scuttle-mcp"));
         // A real browser may be chosen by the caller, as CI does.
@@ -571,7 +572,8 @@ fn a_rendered_page_is_returned_in_windows() {
         let metadata: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(metadata["kind"], "rendered_html", "{metadata}");
         assert_eq!(metadata["url"], url, "{metadata}");
-        assert!(metadata["status"].is_null(), "{metadata}");
+        assert_eq!(metadata["status"], 200, "{metadata}");
+        assert_eq!(metadata["settled"], true, "{metadata}");
         assert_eq!(metadata["start_index"], start, "{metadata}");
         windows.push_str(content[1]["text"].as_str().unwrap());
         start = metadata["next_index"].clone();

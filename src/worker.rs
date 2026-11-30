@@ -151,13 +151,10 @@ fn read_line(input: &mut impl BufRead, limit: usize) -> Option<String> {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Job {
-    /// A fetched page, whose input `html_input` makes. Like the other text jobs, it
+    /// A fetched or rendered page, whose input `html_input` makes. Like the other text jobs, it
     /// converts the whole document and returns one window of the text, as
     /// `Window::encode` writes it.
     Html(Span),
-    /// A page that the browser printed. Its URL is not known, so its input is only the
-    /// page.
-    RenderedHtml(Span),
     /// Text that is only white space counts as no text.
     PdfText(Span),
     PdfPage(u32),
@@ -168,7 +165,7 @@ impl Job {
     /// is what the window can hold, with room for any reason.
     fn output_limit(self) -> usize {
         match self {
-            Job::Html(span) | Job::RenderedHtml(span) | Job::PdfText(span) => {
+            Job::Html(span) | Job::PdfText(span) => {
                 Window::max_encoded_bytes(span).max(MAX_REASON_BYTES)
             }
             Job::PdfPage(_) => MAX_BYTES,
@@ -185,23 +182,18 @@ impl Job {
         };
         match self {
             Job::Html(span) => windowed("html", span),
-            Job::RenderedHtml(span) => windowed("rendered-html", span),
             Job::PdfText(span) => windowed("pdf-text", span),
             Job::PdfPage(page) => vec!["pdf-page".into(), page.to_string()],
         }
     }
 
-    /// `page_url` is where a fetched HTML page came from, and empty for other jobs.
+    /// `page_url` is where an HTML page was read, and empty for other jobs.
     fn run(self, page_url: &str, input: Vec<u8>) -> Result<Vec<u8>, String> {
         let windowed = |text: &str, span| Window::of(text.chars(), span).encode();
-        let converted = |page_url, span| {
-            html::to_text(&input, page_url)
-                .map(|text| windowed(&text, span))
-                .map_err(|_| "Could not read the HTML page".into())
-        };
         match self {
-            Job::Html(span) => converted(Some(page_url), span),
-            Job::RenderedHtml(span) => converted(None, span),
+            Job::Html(span) => html::to_text(&input, page_url)
+                .map(|text| windowed(&text, span))
+                .map_err(|_| "Could not read the HTML page".into()),
             Job::PdfText(span) => pdf_extract::extract_text_from_mem(&input)
                 .map(|text| {
                     let blank = text.trim().is_empty();
@@ -308,31 +300,11 @@ async fn read_capped(reader: impl tokio::io::AsyncRead + Unpin, limit: usize) ->
     (bytes.len() <= allowed).then_some(bytes)
 }
 
-/// Runs the browser under a supervisor child and returns what it printed. `held` is
+/// Runs the browser under a supervisor child, which drives it over the DevTools pipe
+/// to render `url`, and returns what that came to. `url` goes to the supervisor on its
+/// standard input and from there over the pipe, so no process list shows it. `held` is
 /// whatever must last as long as the browser: it is dropped only when the supervisor
 /// has exited, having cleaned up, even if the caller stops waiting.
-pub async fn run_browser(
-    server: &Path,
-    browser: &str,
-    arguments: &[&str],
-    time: Duration,
-    held: impl Send + 'static,
-) -> Result<Vec<u8>, String> {
-    let supervisor = Supervisor {
-        mode: Mode::Dump,
-        input: Vec::new(),
-        output_limit: MAX_BYTES,
-    };
-    supervisor.run(server, browser, arguments, time, held).await
-}
-
-/// As `run_browser`, but the supervisor drives the browser over the DevTools pipe to
-/// render `url`, and returns what that came to. `url` goes to the supervisor on its
-/// standard input and from there over the pipe, so no process list shows it.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the server switches to it next")
-)]
 pub async fn run_devtools(
     server: &Path,
     browser: &str,
@@ -344,86 +316,44 @@ pub async fn run_devtools(
     if url.len() > MAX_URL_BYTES || url.contains('\n') {
         return Err("The URL cannot be rendered".into());
     }
-    let supervisor = Supervisor {
-        mode: Mode::DevTools,
-        input: format!("{url}\n").into_bytes(),
-        output_limit: MAX_FRAME_BYTES,
+    let mut command = tokio::process::Command::new(server);
+    command
+        .arg(ARG)
+        .args(["browser".to_string(), time.as_millis().to_string()])
+        .arg(browser)
+        .args(arguments)
+        // The supervisor treats this pipe closing as the order to clean up, so it
+        // is never killed directly.
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        // Carries cleanup warnings; the browser's own stderr is discarded.
+        .stderr(Stdio::inherit())
+        .process_group(0);
+    let mut supervisor = spawn_alone(&mut command).map_err(|_| "Could not start the browser")?;
+    let mut lifeline = supervisor.stdin.take();
+    let stdout = supervisor
+        .stdout
+        .take()
+        .ok_or("Browser output unavailable")?;
+    let finished = tokio::spawn(async move {
+        let status = supervisor.wait().await;
+        drop(held);
+        status
+    });
+    let exchange = async {
+        if let Some(pipe) = &mut lifeline {
+            // A supervisor that ends early closes the pipe; its status says why.
+            let _ = pipe.write_all(format!("{url}\n").as_bytes()).await;
+        }
+        browser_output(stdout, finished, MAX_FRAME_BYTES).await
     };
-    let frame = supervisor
-        .run(server, browser, arguments, time, held)
-        .await?;
+    let result = tokio::time::timeout(time + GRACE, exchange).await;
+    drop(lifeline);
+    let frame = result.map_err(|_| "The browser took too long")??;
     decode(&frame).ok_or_else(|| "The browser failed".into())
 }
 
-/// How the supervisor gets the page from its browser.
-#[derive(Clone, Copy, PartialEq)]
-enum Mode {
-    /// The browser prints it.
-    Dump,
-    /// The supervisor asks for it over the DevTools pipe.
-    DevTools,
-}
-
-/// One supervisor child, as the server runs it.
-struct Supervisor {
-    mode: Mode,
-    /// Written to its standard input, which then stays open.
-    input: Vec<u8>,
-    output_limit: usize,
-}
-
-impl Supervisor {
-    async fn run(
-        self,
-        server: &Path,
-        browser: &str,
-        arguments: &[&str],
-        time: Duration,
-        held: impl Send + 'static,
-    ) -> Result<Vec<u8>, String> {
-        let kind = match self.mode {
-            Mode::Dump => "browser",
-            Mode::DevTools => "devtools",
-        };
-        let mut command = tokio::process::Command::new(server);
-        command
-            .arg(ARG)
-            .args([kind.to_string(), time.as_millis().to_string()])
-            .arg(browser)
-            .args(arguments)
-            // The supervisor treats this pipe closing as the order to clean up, so it
-            // is never killed directly.
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            // Carries cleanup warnings; the browser's own stderr is discarded.
-            .stderr(Stdio::inherit())
-            .process_group(0);
-        let mut supervisor =
-            spawn_alone(&mut command).map_err(|_| "Could not start the browser")?;
-        let mut lifeline = supervisor.stdin.take();
-        let stdout = supervisor
-            .stdout
-            .take()
-            .ok_or("Browser output unavailable")?;
-        let finished = tokio::spawn(async move {
-            let status = supervisor.wait().await;
-            drop(held);
-            status
-        });
-        let exchange = async {
-            if let Some(pipe) = &mut lifeline {
-                // A supervisor that ends early closes the pipe; its status says why.
-                let _ = pipe.write_all(&self.input).await;
-            }
-            browser_output(stdout, finished, self.output_limit).await
-        };
-        let result = tokio::time::timeout(time + GRACE, exchange).await;
-        drop(lifeline);
-        Ok(result.map_err(|_| "The browser took too long")??)
-    }
-}
-
-// The result frame, which a supervisor in DevTools mode writes once its browser is
+// The result frame, which a supervisor writes once its browser is
 // gone. A page is `+<status, or -> <settled|unsettled> <URL bytes> <HTML bytes>\n`
 // followed by the URL and the HTML; anything else is
 // `-<code> <detail bytes>\n<detail>`. The lengths show a frame that was cut short.
@@ -566,7 +496,6 @@ pub fn child_main(arguments: Vec<String>) -> ! {
     let code = match arguments.next().as_deref() {
         Some("job") => job_child(arguments),
         Some("browser") => browser_supervisor(arguments, std::env::current_exe),
-        Some("devtools") => supervise(Mode::DevTools, arguments, std::env::current_exe),
         Some("guard") => cleanup_guard(arguments),
         _ => None,
     };
@@ -587,7 +516,6 @@ fn job_child(mut arguments: impl Iterator<Item = String>) -> Option<i32> {
     };
     let job = match kind.as_str() {
         "html" => Job::Html(span()?),
-        "rendered-html" => Job::RenderedHtml(span()?),
         "pdf-text" => Job::PdfText(span()?),
         "pdf-page" => Job::PdfPage(arguments.next()?.parse().ok()?),
         _ => return None,
@@ -606,7 +534,7 @@ fn job_child(mut arguments: impl Iterator<Item = String>) -> Option<i32> {
     let mut stdin = std::io::stdin().lock();
     let page_url = match job {
         Job::Html(_) => read_line(&mut stdin, MAX_LINK_BYTES)?,
-        Job::RenderedHtml(_) | Job::PdfText(_) | Job::PdfPage(_) => String::new(),
+        Job::PdfText(_) | Job::PdfPage(_) => String::new(),
     };
     let mut input = Vec::new();
     stdin.take(MAX_BYTES as u64).read_to_end(&mut input).ok()?;
@@ -637,25 +565,16 @@ fn on_stop_signals(handler: libc::sighandler_t) {
     }
 }
 
-/// `guard_program` names the program to run as the cleanup guard: this server itself.
-/// It is asked once the browser has started.
-pub(crate) fn browser_supervisor(
-    arguments: impl Iterator<Item = String>,
-    guard_program: impl FnOnce() -> std::io::Result<PathBuf>,
-) -> Option<i32> {
-    supervise(Mode::Dump, arguments, guard_program)
-}
-
 /// Why the supervisor stopped watching its browser.
 enum End {
     TimedOut,
-    /// The browser exited, a stop was asked for, or the render came to an outcome,
-    /// which only DevTools mode has.
+    /// The render came to an outcome, or with `None`, a stop was asked for first.
     Over(Option<Outcome>),
 }
 
-fn supervise(
-    mode: Mode,
+/// `guard_program` names the program to run as the cleanup guard: this server itself.
+/// It is asked once the browser has started.
+pub(crate) fn browser_supervisor(
     mut arguments: impl Iterator<Item = String>,
     guard_program: impl FnOnce() -> std::io::Result<PathBuf>,
 ) -> Option<i32> {
@@ -665,12 +584,10 @@ fn supervise(
     on_stop_signals(request_stop as extern "C" fn(libc::c_int) as libc::sighandler_t);
     let (url_sender, url_receiver) = mpsc::channel();
     thread::spawn(move || {
-        if mode == Mode::DevTools {
-            // The URL is the first line. Without all of it there is nothing to do.
-            match read_line(&mut std::io::stdin().lock(), MAX_URL_BYTES) {
-                Some(url) => drop(url_sender.send(url)),
-                None => STOP_REQUESTED.store(true, Ordering::SeqCst),
-            }
+        // The URL is the first line. Without all of it there is nothing to do.
+        match read_line(&mut std::io::stdin().lock(), MAX_URL_BYTES) {
+            Some(url) => drop(url_sender.send(url)),
+            None => STOP_REQUESTED.store(true, Ordering::SeqCst),
         }
         // Returns when the server closes the pipe or dies.
         let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
@@ -689,10 +606,7 @@ fn supervise(
             .stdin(stdin)
             .stderr(Stdio::null())
             .process_group(0);
-        let pipes = match mode {
-            Mode::Dump => None,
-            Mode::DevTools => Some(devtools_pipes(&mut command)?),
-        };
+        let pipes = devtools_pipes(&mut command)?;
         // Returning drops the command, and with it this process's copies of the
         // browser's ends, before anything else starts.
         command.spawn().map(|child| (child, pipes))
@@ -709,10 +623,7 @@ fn supervise(
         return Some(NOT_STARTED);
     };
     let deadline = Instant::now() + time;
-    let end = match pipes {
-        None => watch(child.id(), deadline),
-        Some(pipes) => control(child.id(), &url_receiver, pipes, deadline),
-    };
+    let end = control(child.id(), &url_receiver, pipes, deadline);
     // The browser is not reaped yet, so its process group id cannot have been reused.
     stop_browser(child.id(), &run.directory);
     let status = child.wait();
@@ -724,7 +635,6 @@ fn supervise(
     Some(match (end, status) {
         (End::TimedOut, _) => TIMED_OUT,
         (_, Err(_)) => 1,
-        (End::Over(_), Ok(status)) if mode == Mode::Dump => i32::from(!status.success()),
         // Written only now, so that a reader that stalls cannot delay the cleanup.
         // How the browser ended says nothing: this process has just killed it.
         (End::Over(Some(outcome)), Ok(_)) => {
@@ -741,18 +651,6 @@ const POLL: Duration = Duration::from_millis(50);
 /// How many commands may await writing. A browser that is this far behind has stopped
 /// reading.
 const MAX_UNWRITTEN: usize = 256;
-
-/// Waits for a browser that works by itself.
-fn watch(browser: u32, deadline: Instant) -> End {
-    loop {
-        match has_exited(browser) {
-            Ok(false) if STOP_REQUESTED.load(Ordering::SeqCst) => return End::Over(None),
-            Ok(false) if Instant::now() >= deadline => return End::TimedOut,
-            Ok(false) => thread::sleep(POLL),
-            Ok(true) | Err(_) => return End::Over(None),
-        }
-    }
-}
 
 /// The supervisor's ends of the DevTools pipes.
 type Pipes = (PipeWriter, PipeReader);

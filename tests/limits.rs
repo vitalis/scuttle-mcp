@@ -113,6 +113,14 @@ fn script(directory: &Path, body: &str) -> PathBuf {
     path
 }
 
+/// A browser that renders whatever the shell script `body` prints.
+fn page_browser(directory: &Path, body: &str) -> PathBuf {
+    let path = script(directory, "");
+    std::fs::write(&path, include_str!("support/page_browser.pl")).unwrap();
+    std::fs::write(directory.join("browser.sh"), body).unwrap();
+    path
+}
+
 /// A browser with a child process, which records both ids and its profile, then hangs.
 const HANGING_BROWSER: &str = r#"
 for arg in "$@"; do case "$arg" in --user-data-dir=*) echo "${arg#--user-data-dir=}" > "$RECORD/profile" ;; esac; done
@@ -202,7 +210,7 @@ fn cancelling_a_render_stops_the_browser_and_removes_its_profile() {
 fn at_most_two_children_run_at_once() {
     let directory = tempfile::tempdir().unwrap();
     // `mkdir` is atomic, so each run claims a slot and reports how many are held.
-    let browser = script(
+    let browser = page_browser(
         directory.path(),
         r#"
 mkdir "$RECORD/running.$$"
@@ -543,9 +551,9 @@ fn a_server_sweeps_the_temporary_directory_it_was_given() {
 
 #[test]
 #[ignore = "needs headless Chromium"]
-fn a_directory_is_kept_for_as_long_as_an_orphaned_real_browser_lives() {
-    // A script that never ends keeps the browser running without any network, which an
-    // orphan has lost: the proxy goes when the render it served ends.
+fn an_orphaned_real_browser_ends_with_its_pipe_and_its_directory_is_removed() {
+    // A script that never ends keeps the browser busy: only the closing of the
+    // DevTools pipe, which the supervisor held, can end it.
     let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", site.local_addr().unwrap());
     let (loading, loaded) = channel();
@@ -585,6 +593,9 @@ fn a_directory_is_kept_for_as_long_as_an_orphaned_real_browser_lives() {
     // Time for the script to start.
     thread::sleep(Duration::from_secs(1));
     let helpers = descendants(render.browser);
-    assert_kept_until_the_browser_ends(render);
+    kill("-KILL", &[render.guard, render.supervisor]);
+    assert_all_exit(&[render.guard, render.supervisor, render.browser]);
     assert_all_exit(&helpers);
+    let _later = render.start_another_server();
+    assert_removed(&render.run);
 }

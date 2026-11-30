@@ -273,7 +273,7 @@ async fn html_windows_join_to_the_whole_converted_page() {
     assert_eq!(calls, 1);
     assert_eq!(
         whole,
-        crate::html::to_text(html.as_bytes(), Some("http://fixture.test/")).unwrap()
+        crate::html::to_text(html.as_bytes(), "http://fixture.test/").unwrap()
     );
     let (joined, calls) = read_all("text/html", html.as_bytes(), 11).await;
     assert!(calls > 3);
@@ -382,7 +382,7 @@ async fn a_parsing_child_sends_only_the_total_and_the_window() {
     assert_eq!(output.unwrap(), b"250004\nword word ");
     let output = job(Job::Html(span(250_000, 100)), input.clone(), ROOMY).await;
     assert_eq!(output.unwrap(), b"250004\nend\n");
-    let output = job(Job::RenderedHtml(span(250_000, 2)), html.into(), ROOMY).await;
+    let output = job(Job::Html(span(250_000, 2)), input, ROOMY).await;
     assert_eq!(output.unwrap(), b"250004\nen");
     let words = pdf_with_stream("BT /F1 24 Tf 60 700 Td (Hello PDF) Tj ET");
     let output = job(Job::PdfText(span(0, 100)), words.clone(), ROOMY).await;

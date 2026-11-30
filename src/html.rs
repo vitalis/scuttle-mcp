@@ -19,17 +19,13 @@ const RESOLVE_BUDGET: usize = 2_000_000;
 
 /// Converts `html`, resolving its links as a browser showing it at `page_url` would.
 /// Links are left as written if that is not a URL.
-///
-/// `None` is for a rendered page, whose URL after any redirects is not known. Its links
-/// are resolved only if its base is absolute, and are otherwise left as written.
-pub fn to_text(html: &[u8], page_url: Option<&str>) -> Result<String, html2text::Error> {
+pub fn to_text(html: &[u8], page_url: &str) -> Result<String, html2text::Error> {
     // Without the overflow, deeply nested blocks can fail a whole page with a table.
     let config = config::plain().no_link_wrapping().allow_width_overflow();
     let dom = config.parse_html(html)?;
-    let base = match page_url.map(Url::parse) {
-        Some(Ok(page)) => fetched_base(find_base_href(&dom.document, html)?, page),
-        Some(Err(_)) => None,
-        None => find_base_href(&dom.document, html)?.and_then(|href| absolute_base(&href)),
+    let base = match Url::parse(page_url) {
+        Ok(page) => fetched_base(find_base_href(&dom.document, html)?, page),
+        Err(_) => None,
     };
     if let Some(base) = base {
         resolve_links(&dom.document, &base);
@@ -110,26 +106,6 @@ fn fetched_base(href: Option<String>, page: Url) -> Option<Url> {
         Ok(base) if !is_unusable_base(&base) => short_enough(base),
         _ => Some(page),
     }
-}
-
-/// A `<base href>` that means the same whatever the page's URL is, and that relative
-/// paths can be built on, unlike a `mailto:` one.
-fn absolute_base(href: &str) -> Option<Url> {
-    if href.len() > MAX_LINK_BYTES {
-        return None;
-    }
-    let base = Url::parse(href)
-        .ok()
-        .filter(|base| !is_unusable_base(base) && !base.cannot_be_a_base())?;
-    // `https:docs/` is relative on an `https` page, although it parses by itself.
-    if matches!(base.scheme(), "http" | "https")
-        && !href
-            .split_once(':')
-            .is_some_and(|(_, rest)| rest.starts_with("//"))
-    {
-        return None;
-    }
-    short_enough(base)
 }
 
 /// Whether the HTML standard has browsers ignore this base.

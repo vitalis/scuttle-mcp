@@ -14,12 +14,14 @@ mod queue;
 mod render;
 mod search;
 mod sweep;
+mod switch;
 
 use crate::network::{Guard, Interface, is_public, is_reachable_target, vet_answer};
 use std::net::{IpAddr, SocketAddr};
 use std::{
     io::{Read, Write},
     net::TcpListener,
+    path::{Path, PathBuf},
     thread,
 };
 
@@ -542,7 +544,6 @@ async fn streaming_response_size_limit_is_enforced_without_content_length() {
 
 #[tokio::test]
 async fn fetch_renders_javascript_in_browser() {
-    use std::os::unix::fs::PermissionsExt;
     if std::env::var_os("SCUTTLE_MCP_BROWSER_UNIT_CHILD").is_some() {
         let tools = web("http://127.0.0.1:1");
         let result = tools
@@ -556,22 +557,21 @@ async fn fetch_renders_javascript_in_browser() {
         assert_eq!(json["kind"], "rendered_html");
         let content = page_text(&result);
         assert!(content.contains("browser test"));
-        // The page's final URL is not known, so the link stays as written.
+        // Resolved against the URL the browser ended up at.
         assert!(
-            content.lines().any(|line| line == "[1]: /login"),
+            content
+                .lines()
+                .any(|line| line == "[1]: https://example.com/login"),
             "{content}"
         );
-        assert!(json["status"].is_null());
+        assert_eq!(json["status"], 200);
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let browser = dir.path().join("browser");
-    std::fs::write(
-        &browser,
-        "#!/bin/sh\nprintf '<html><body>browser test <a href=\"/login\">in</a></body></html>'\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let browser = page_browser(
+        dir.path(),
+        "printf '<html><body>browser test <a href=\"/login\">in</a></body></html>'",
+    );
     let child = std::process::Command::new(std::env::current_exe().unwrap())
         .arg("--exact")
         .arg("tests::fetch_renders_javascript_in_browser")
@@ -860,6 +860,15 @@ async fn render(tools: &WebTools, url: String) -> String {
     page_text(&tools.fetch(args).await.unwrap())
 }
 
+async fn render_error(tools: &WebTools, url: String) -> String {
+    let args = FetchArgs {
+        render_js: Some(true),
+        ..fetch(&url)
+    };
+    let found = tools.fetch(args).await.map(|blocks| page_text(&blocks));
+    found.unwrap_err()
+}
+
 /// What a page's site tries to load from the other side: by redirect, then as an
 /// image, a frame and a WebSocket.
 const CROSSINGS: [&str; 4] = ["/redirected", "/image", "/frame", "/socket"];
@@ -967,8 +976,8 @@ async fn cross_sides(local_to_public: bool, run: Run) -> Crossing {
         let [page, redirect] = pages;
         let page = render(&tools, page).await;
         assert!(page.contains("script ran"), "{base}: {page}");
-        let redirected = render(&tools, redirect).await;
-        assert!(redirected.contains("Blocked a local"), "{redirected}");
+        // The requested page itself is refused now, which is an error, not its text.
+        assert_eq!(render_error(&tools, redirect).await, PRIVATE_ADDRESS);
     } else {
         // No tool call permits both sides or takes a relay, so the browser is run here.
         let browser = env::var("SCUTTLE_MCP_BROWSER")
@@ -983,7 +992,10 @@ async fn cross_sides(local_to_public: bool, run: Run) -> Crossing {
         }
         let args = proxy::browser_args(address);
         for url in &pages {
-            render_javascript_with_browser(&built_server(), url, &browser, &args, ())
+            let mut arguments = BROWSER_FLAGS.to_vec();
+            arguments.extend(args.iter().map(String::as_str));
+            let server = built_server();
+            worker::run_devtools(&server, &browser, &arguments, url, BROWSER_TIME, ())
                 .await
                 .unwrap();
         }
@@ -1317,21 +1329,29 @@ fn fake_browser(directory: &Path, body: &str) -> String {
     path.to_str().unwrap().to_owned()
 }
 
-async fn browse(browser: &str, seconds: u64) -> Result<Vec<u8>, String> {
+/// A browser that renders whatever the shell script `body` prints.
+fn page_browser(directory: &Path, body: &str) -> String {
+    let path = fake_browser(directory, "");
+    std::fs::write(&path, include_str!("../tests/support/page_browser.pl")).unwrap();
+    std::fs::write(format!("{path}.sh"), body).unwrap();
+    path
+}
+
+/// Renders with `server` as the supervisor, within `seconds`.
+async fn browse_with(server: &Path, browser: &str, seconds: u64) -> Result<cdp::Outcome, String> {
     let time = Duration::from_secs(seconds);
-    worker::run_browser(&built_server(), browser, &["https://example.org"], time, ()).await
+    worker::run_devtools(server, browser, &[], "https://example.org/", time, ()).await
+}
+
+async fn browse(browser: &str, seconds: u64) -> Result<cdp::Outcome, String> {
+    browse_with(&built_server(), browser, seconds).await
 }
 
 #[tokio::test]
-async fn browser_supervisor_returns_output_and_reports_failures() {
+async fn browser_supervisor_reports_failures() {
     let dir = tempfile::tempdir().unwrap();
-    let browser = fake_browser(dir.path(), "printf 'dynamic output'");
-    assert_eq!(browse(&browser, 10).await.unwrap(), b"dynamic output");
     let browser = fake_browser(dir.path(), "exit 2");
-    assert_eq!(
-        browse(&browser, 10).await.unwrap_err(),
-        "The browser failed"
-    );
+    assert_eq!(browse(&browser, 10).await, Ok(cdp::Outcome::Broken));
     assert_eq!(
         browse("/not/a/browser", 10).await.unwrap_err(),
         "Could not start the browser"
@@ -1351,11 +1371,12 @@ async fn browser_timeout_message_does_not_reveal_its_path() {
 }
 
 #[tokio::test]
-async fn endless_browser_output_is_cut_off_early() {
+async fn endless_supervisor_output_is_cut_off_early() {
     let dir = tempfile::tempdir().unwrap();
-    let browser = fake_browser(dir.path(), "exec /usr/bin/yes");
+    // Stands in for a supervisor that writes without end.
+    let endless = PathBuf::from(fake_browser(dir.path(), "exec /usr/bin/yes"));
     let started = std::time::Instant::now();
-    let error = browse(&browser, 60).await.unwrap_err();
+    let error = browse_with(&endless, "unused", 20).await.unwrap_err();
     assert!(error.contains("size limit"), "{error}");
     assert!(started.elapsed() < Duration::from_secs(15));
 }
@@ -1387,7 +1408,9 @@ async fn abandoned_render_keeps_its_slot_until_the_browser_is_gone() {
     let slots = Arc::new(Semaphore::new(1));
     let slot = slots.clone().acquire_owned().await.unwrap();
     let server = built_server();
-    let render = worker::run_browser(&server, &browser, &[], Duration::from_secs(20), slot);
+    let time = Duration::from_secs(20);
+    let url = "https://example.org/";
+    let render = worker::run_devtools(&server, &browser, &[], url, time, slot);
     assert!(
         tokio::time::timeout(Duration::from_millis(500), render)
             .await
@@ -1400,14 +1423,14 @@ async fn abandoned_render_keeps_its_slot_until_the_browser_is_gone() {
 }
 
 #[tokio::test]
-async fn render_finishes_when_an_escaped_process_holds_its_output() {
+async fn render_finishes_when_an_escaped_process_holds_its_pipes() {
     let dir = tempfile::tempdir().unwrap();
     let record = dir.path().join("escaped");
     // The helper starts its own session, so it leaves the browser's process group.
     let browser = fake_browser(
         dir.path(),
         &format!(
-            "/usr/bin/perl -MPOSIX -e 'POSIX::setsid(); open F, \">\", $ARGV[0]; print F $$; close F; sleep 20' '{0}' &\nwhile [ ! -s '{0}' ]; do /bin/sleep 0.05; done\nprintf 'page output'",
+            "/usr/bin/perl -MPOSIX -e 'POSIX::setsid(); open F, \">\", $ARGV[0]; print F $$; close F; sleep 20' '{0}' &\nwhile [ ! -s '{0}' ]; do /bin/sleep 0.05; done",
             record.display()
         ),
     );
@@ -1417,7 +1440,8 @@ async fn render_finishes_when_an_escaped_process_holds_its_output() {
             .args(["-9", &pid])
             .status();
     }
-    assert_eq!(result.unwrap(), b"page output");
+    // Ended by the browser's exit, not by the deadline.
+    assert_eq!(result, Ok(cdp::Outcome::Broken));
 }
 
 /// Runs a child directly, holding its stdin open so only its own deadline can end it.
@@ -1476,9 +1500,7 @@ async fn server_times_out_a_supervisor_that_does_not() {
     // Stands in for a supervisor that ignores its deadline.
     let stuck = PathBuf::from(fake_browser(dir.path(), "exec /bin/sleep 12 2>/dev/null"));
     let started = std::time::Instant::now();
-    let error = worker::run_browser(&stuck, "unused", &[], Duration::from_secs(1), ())
-        .await
-        .unwrap_err();
+    let error = browse_with(&stuck, "unused", 1).await.unwrap_err();
     assert_eq!(error, "The browser took too long");
     assert!(started.elapsed() < Duration::from_secs(6));
 }
@@ -1489,12 +1511,7 @@ async fn every_parsing_job_waits_for_a_slot() {
         children: Arc::new(Semaphore::new(0)),
         ..web("http://127.0.0.1:1")
     };
-    for kind in [
-        Job::Html(WHOLE),
-        Job::RenderedHtml(WHOLE),
-        Job::PdfText(WHOLE),
-        Job::PdfPage(1),
-    ] {
+    for kind in [Job::Html(WHOLE), Job::PdfText(WHOLE), Job::PdfPage(1)] {
         let job = tools.parse(kind, pdf(), ROOMY);
         let waited = tokio::time::timeout(Duration::from_millis(500), job).await;
         assert!(waited.is_err(), "{kind:?} ran without a slot");
@@ -1918,9 +1935,13 @@ async fn a_real_browser_loads_nothing_from_a_listed_address() {
         let base = "http://public.test:8000";
         let text = render(&tools, format!("{base}/page")).await;
         assert!(text.contains("script ran"), "{text}");
-        let redirected = render(&tools, format!("{base}/redirect")).await;
-        let expected = if listed { "Blocked a local" } else { "arrived" };
-        assert!(redirected.contains(expected), "{redirected}");
+        let redirect = format!("{base}/redirect");
+        if listed {
+            assert_eq!(render_error(&tools, redirect).await, PRIVATE_ADDRESS);
+        } else {
+            let redirected = render(&tools, redirect).await;
+            assert!(redirected.contains("arrived"), "{redirected}");
+        }
         thread::sleep(Duration::from_millis(500));
         let asked = page_seen.lock().unwrap().clone();
         assert!(asked.iter().any(|path| path == "/redirect"), "{asked:?}");

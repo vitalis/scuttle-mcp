@@ -1,12 +1,7 @@
-use std::{
-    env,
-    ffi::OsString,
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{env, ffi::OsString, path::PathBuf, sync::Arc, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use cdp::{Outcome, Stuck};
 use config::Config;
 use network::{Guard, Network, PRIVATE_ADDRESS, PublicResolver, is_refused_literal};
 use reqwest::{Client, Url};
@@ -47,6 +42,23 @@ const PDF_LIMITS: Limits = Limits {
     memory: 1 << 30,
 };
 const BROWSER_TIME: Duration = Duration::from_secs(30);
+/// The browser's switches. The supervisor adds the profile, the DevTools pipe and the
+/// first page, and `proxy::browser_args` sends the traffic to the proxy. The sandbox
+/// stays on and no DevTools port is opened.
+const BROWSER_FLAGS: [&str; 7] = [
+    "--headless=new",
+    "--disable-gpu",
+    "--disable-background-networking",
+    "--no-first-run",
+    "--no-default-browser-check",
+    // Only the one page that is watched may load documents, and each time anew.
+    "--block-new-web-contents",
+    "--disable-back-forward-cache",
+];
+/// What a rendered result says if a limit ended the render before the page settled.
+const UNSETTLED: &str =
+    "A limit ended the render before the page settled; this copy may be incomplete or out of date";
+const COULD_NOT_FETCH: &str = "Could not fetch the page";
 const MAX_CHILDREN: usize = 2;
 /// Fetches in progress, which bounds the downloaded bodies held while jobs queue.
 const MAX_REQUESTS: usize = 8;
@@ -124,6 +136,10 @@ impl FetchArgs {
 #[derive(Serialize)]
 struct Description<'a> {
     url: &'a str,
+    /// Only for a rendered page whose URL was too long to repeat: `url` is then its
+    /// origin, or its scheme.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    url_shortened: bool,
     status: Option<u16>,
     kind: &'a str,
     start_index: usize,
@@ -132,6 +148,97 @@ struct Description<'a> {
     next_index: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<&'a str>,
+    /// Only for a rendered page: `false` if a limit ended the render while the page
+    /// was still moving.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    settled: Option<bool>,
+    /// Only for a rendered page: how many of its requests the proxy's rules refused.
+    /// Their hosts are not named.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blocked_requests: Option<usize>,
+}
+
+/// A page as the browser rendered it.
+#[derive(Debug, PartialEq)]
+struct Rendered {
+    /// `None` for a document that no response made.
+    status: Option<u16>,
+    /// Where the browser ended up.
+    url: String,
+    html: String,
+    settled: bool,
+    blocked_requests: usize,
+}
+
+/// What stands for a rendered page's URL that is too long to repeat. A page chooses its
+/// path, query and fragment through its history, with no limit that would keep them
+/// from filling the description. `None` for a URL that is short enough.
+fn shortened_url(url: &str) -> Option<String> {
+    if url.len() <= MAX_LINK_BYTES {
+        return None;
+    }
+    let Ok(parsed) = Url::parse(url) else {
+        return Some(String::new());
+    };
+    let origin = format!("{}/", parsed.origin().ascii_serialization());
+    let web = matches!(parsed.scheme(), "http" | "https") && origin.len() <= MAX_LINK_BYTES;
+    Some(if web {
+        origin
+    } else {
+        format!("{}:", parsed.scheme())
+    })
+}
+
+/// What the caller gets for a render's outcome. `refusals` is the record of the
+/// render's proxy.
+fn rendered(outcome: Outcome, refusals: &proxy::Refusals) -> Result<Rendered, String> {
+    let still = |reason| {
+        Err(format!(
+            "The page did not stay still long enough to render ({reason})"
+        ))
+    };
+    match outcome {
+        Outcome::Page {
+            status,
+            url,
+            html,
+            settled,
+        } => Ok(Rendered {
+            status,
+            url,
+            html,
+            settled,
+            blocked_requests: refusals.blocked_requests(),
+        }),
+        Outcome::Refused(refused) => Err(refusal_error(refused).into()),
+        // The browser does not see why a tunnel was not opened; the proxy does.
+        Outcome::Tunnel(authority) => Err(Url::parse(&format!("https://{authority}/"))
+            .ok()
+            .and_then(|url| refusals.tunnel(&url))
+            .map_or(COULD_NOT_FETCH, refusal_error)
+            .into()),
+        Outcome::Net(Some(error)) => Err(format!("Could not load the page ({error})")),
+        Outcome::Net(None) => Err("Could not load the page".into()),
+        Outcome::Download => Err("The URL is a download, not a page".into()),
+        Outcome::TooLarge => Err("The rendered page exceeds the size limit".into()),
+        Outcome::TimedOut => Err("The browser took too long".into()),
+        Outcome::Stuck(Stuck::Navigating) => still("it kept reloading"),
+        Outcome::Stuck(Stuck::Dialogs) => still("it kept opening dialogs"),
+        Outcome::Stuck(Stuck::Unresponsive) => still("it stopped responding"),
+        Outcome::Broken => Err("The browser failed".into()),
+    }
+}
+
+/// The error for a page that the proxy refused, worded as a direct fetch words it.
+fn refusal_error(refused: proxy::Refused) -> &'static str {
+    match refused {
+        proxy::Refused::PrivateAddress => PRIVATE_ADDRESS,
+        proxy::Refused::RequestLimit => "The page made too many requests to render",
+        proxy::Refused::BadRequest
+        | proxy::Refused::CannotFetch
+        | proxy::Refused::CannotConnect
+        | proxy::Refused::BadResponse => COULD_NOT_FETCH,
+    }
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -422,16 +529,22 @@ impl WebTools {
     }
 
     /// `reach` limits what the page can load.
-    async fn render_javascript(&self, url: &str, reach: proxy::Reach) -> Result<Vec<u8>, String> {
+    async fn render_javascript(&self, url: &str, reach: proxy::Reach) -> Result<Rendered, String> {
         let browser = browser_executable(env::var_os("SCUTTLE_MCP_BROWSER"), find_browser)?;
         let slot = self.child_slot().await?;
         let proxy = proxy::start(reach, self.guard.clone()).await?;
-        let args = proxy::browser_args(proxy.address);
+        let proxy_args = proxy::browser_args(proxy.address);
+        let mut args = BROWSER_FLAGS.to_vec();
+        args.extend(proxy_args.iter().map(String::as_str));
+        // Shared with the proxy, and read once the render is over.
+        let refusals = proxy.refusals.clone();
         // Dropping the proxy frees its port, which a later proxy with another reach
         // could then be given. So it lives, like the slot, until the supervisor has
         // exited, even if this call is cancelled or times out first.
         let held = (proxy, slot);
-        render_javascript_with_browser(&self.worker, url, &browser, &args, held).await
+        let outcome =
+            worker::run_devtools(&self.worker, &browser, &args, url, BROWSER_TIME, held).await?;
+        rendered(outcome, &refusals)
     }
 
     async fn child_slot(&self) -> Result<OwnedSemaphorePermit, String> {
@@ -459,19 +572,10 @@ impl WebTools {
         Window::decode(&output, span).ok_or(Failure::Crashed)
     }
 
-    /// Converts a page that was read from `page_url`, or with `None`, one that the
-    /// browser printed.
-    async fn html_text(
-        &self,
-        page_url: Option<&str>,
-        html: Vec<u8>,
-        span: Span,
-    ) -> Result<Window, String> {
-        let (job, input) = match page_url {
-            Some(url) => (Job::Html(span), worker::html_input(url, html)),
-            None => (Job::RenderedHtml(span), html),
-        };
-        self.parse_window(job, span, input, HTML_LIMITS)
+    /// Converts a page that was read, or rendered, at `page_url`.
+    async fn html_text(&self, page_url: &str, html: Vec<u8>, span: Span) -> Result<Window, String> {
+        let input = worker::html_input(page_url, html);
+        self.parse_window(Job::Html(span), span, input, HTML_LIMITS)
             .await
             .map_err(|failure| match failure {
                 Failure::TimedOut => "HTML page took too long to convert".into(),
@@ -515,15 +619,26 @@ impl WebTools {
         let (url, reach) = self.target_url(&args.url, render_js)?;
         let _request = wait_in_line(&self.admitted, &self.requests).await?;
         if render_js {
-            let html = self.render_javascript(url.as_str(), reach).await?;
-            // The URL after any redirects is not known for a rendered page.
-            let window = self.html_text(None, html, span).await?;
-            return text_result(url.as_str(), None, "rendered_html", span, window);
+            let page = self.render_javascript(url.as_str(), reach).await?;
+            let html = page.html.into_bytes();
+            let window = self.html_text(&page.url, html, span).await?;
+            let short = shortened_url(&page.url);
+            let url = short.as_deref().unwrap_or(&page.url);
+            let description = Description {
+                url_shortened: short.is_some(),
+                note: (!page.settled).then_some(UNSETTLED),
+                settled: Some(page.settled),
+                blocked_requests: Some(page.blocked_requests),
+                ..Description::of(url, page.status, "rendered_html", span, &window)
+            };
+            return text_result(description, span, window);
         }
-        let response =
-            self.client.get(url).send().await.map_err(|error| {
-                fetch_error(&error, PRIVATE_ADDRESS, "Could not fetch the page")
-            })?;
+        let response = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .map_err(|error| fetch_error(&error, PRIVATE_ADDRESS, COULD_NOT_FETCH))?;
         let status = response.status().as_u16();
         let final_url = response.url().to_string();
         let content_type = response
@@ -547,7 +662,8 @@ impl WebTools {
         }
         if media_type == "application/pdf" || bytes.starts_with(b"%PDF-") {
             let window = self.pdf_text(bytes, span).await?;
-            return text_result(&final_url, Some(status), "pdf", span, window);
+            let description = Description::of(&final_url, Some(status), "pdf", span, &window);
+            return text_result(description, span, window);
         }
         let essence = essence(&media_type);
         if !is_textual(essence) {
@@ -563,11 +679,12 @@ impl WebTools {
             ));
         }
         let window = if is_html(essence) {
-            self.html_text(Some(&final_url), bytes, span).await?
+            self.html_text(&final_url, bytes, span).await?
         } else {
             Window::of(window::lossy_chars(&bytes), span)
         };
-        text_result(&final_url, Some(status), "text", span, window)
+        let description = Description::of(&final_url, Some(status), "text", span, &window);
+        text_result(description, span, window)
     }
 
     async fn pdf_page_image(&self, args: PdfPageArgs) -> Result<Vec<ContentBlock>, String> {
@@ -748,12 +865,29 @@ fn image_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+impl<'a> Description<'a> {
+    /// Describes the window that `span` asked for of a text of this `kind`.
+    fn of(url: &'a str, status: Option<u16>, kind: &'a str, span: Span, window: &Window) -> Self {
+        Description {
+            url,
+            url_shortened: false,
+            status,
+            kind,
+            start_index: span.start,
+            returned_chars: window.text.chars().count(),
+            total_chars: window.total,
+            next_index: window.next_index(span),
+            note: (kind == "pdf" && window.total == 0).then_some(NO_PDF_TEXT),
+            settled: None,
+            blocked_requests: None,
+        }
+    }
+}
+
 /// The blocks of a text result: the server's description of the window, then the
 /// window itself, unchanged. An empty text has no second block.
 fn text_result(
-    url: &str,
-    status: Option<u16>,
-    kind: &str,
+    description: Description,
     span: Span,
     window: Window,
 ) -> Result<Vec<ContentBlock>, String> {
@@ -763,16 +897,6 @@ fn text_result(
             span.start, window.total
         ));
     }
-    let description = Description {
-        url,
-        status,
-        kind,
-        start_index: span.start,
-        returned_chars: window.text.chars().count(),
-        total_chars: window.total,
-        next_index: window.next_index(span),
-        note: (kind == "pdf" && window.total == 0).then_some(NO_PDF_TEXT),
-    };
     let description =
         serde_json::to_string(&description).map_err(|_| "Could not encode the result")?;
     let mut blocks = vec![ContentBlock::text(description)];
@@ -780,27 +904,6 @@ fn text_result(
         blocks.push(ContentBlock::text(window.text));
     }
     Ok(blocks)
-}
-
-async fn render_javascript_with_browser(
-    server: &Path,
-    url: &str,
-    browser: &str,
-    extra_args: &[String],
-    held: impl Send + 'static,
-) -> Result<Vec<u8>, String> {
-    let mut args = vec![
-        "--headless=new",
-        "--disable-gpu",
-        "--disable-background-networking",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--virtual-time-budget=10000",
-        "--dump-dom",
-    ];
-    args.extend(extra_args.iter().map(String::as_str));
-    args.push(url);
-    worker::run_browser(server, browser, &args, BROWSER_TIME, held).await
 }
 
 /// The browser to render with: the `configured` one, or else whatever `discover` finds.

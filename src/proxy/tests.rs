@@ -666,10 +666,14 @@ async fn load(url: &str, args: &[String]) -> String {
 
 async fn load_with(browser: &str, url: &str, args: &[String]) -> String {
     let server = crate::tests::built_server();
-    let page = crate::render_javascript_with_browser(&server, url, browser, args, ())
-        .await
-        .unwrap();
-    String::from_utf8_lossy(&page).into_owned()
+    let mut arguments = crate::BROWSER_FLAGS.to_vec();
+    arguments.extend(args.iter().map(String::as_str));
+    let render =
+        crate::worker::run_devtools(&server, browser, &arguments, url, crate::BROWSER_TIME, ());
+    match render.await.unwrap() {
+        crate::cdp::Outcome::Page { html, .. } => html,
+        outcome => panic!("{url}: {outcome:?}"),
+    }
 }
 
 /// Loads the probing page, through a proxy with `reach` or with none, and returns the
@@ -972,6 +976,27 @@ fn net_log_events(log: &serde_json::Value, names: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// Loads `url` in the headless shell by itself, which then exits and so finishes its
+/// net log. A render ends its browser by killing it, which would cut the log short.
+async fn dump(url: &str, args: &[String]) {
+    let browser = headless_browser();
+    assert!(browser.ends_with("headless-shell") || browser.ends_with("headless_shell"));
+    let profile = tempfile::tempdir().unwrap();
+    let mut command = tokio::process::Command::new(browser);
+    command
+        .arg(format!("--user-data-dir={}", profile.path().display()))
+        .args(crate::BROWSER_FLAGS)
+        .args(["--virtual-time-budget=10000", "--dump-dom"])
+        .args(args)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let ran = tokio::time::timeout(crate::BROWSER_TIME, command.status()).await;
+    assert!(ran.expect("the browser did not end").unwrap().success());
+}
+
 /// For request names only, each of the proxy and the resolver rule is enough by itself
 /// to leave no resolver job in the net log. Each is tried without the other, because
 /// with both, losing either one would go unnoticed. A net log holds only what Chromium
@@ -999,7 +1024,7 @@ async fn the_proxy_and_the_resolver_rule_each_stop_resolver_jobs_for_requests() 
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("net.json");
         args.push(format!("--log-net-log={}", log.display()));
-        load(&format!("http://127.0.0.1:{site}/"), &args).await;
+        dump(&format!("http://127.0.0.1:{site}/"), &args).await;
         assert!(seen.lock().unwrap().iter().any(|path| path == "/slow"));
         let log = serde_json::from_slice(&std::fs::read(log).unwrap()).unwrap();
         let requests = net_log_events(
@@ -1965,19 +1990,11 @@ async fn requests_beyond_the_cap_are_refused_without_being_looked_up_or_dialed()
     assert!(exchange(&next, REFUSED).await.starts_with("HTTP/1.1 403 "));
 }
 
-/// Until a render can report a refused page as an error, production sets no cap:
-/// `--dump-dom` would return the refusal as a page that rendered.
+/// The cap that applies to every render, counted without any traffic.
 #[test]
-fn production_renders_are_not_capped_yet() {
-    assert_eq!(Limits::default().requests, usize::MAX);
-    let refusals = Refusals::default();
-    assert!((0..=MAX_REQUESTS).all(|_| refusals.admit(Limits::default().requests)));
-}
-
-/// The cap that is to apply, counted without any traffic.
-#[test]
-fn the_cap_admits_exactly_a_thousand_requests() {
+fn production_renders_are_capped_at_a_thousand_requests() {
     assert_eq!(MAX_REQUESTS, 1000);
+    assert_eq!(Limits::default().requests, MAX_REQUESTS);
     let refusals = Refusals::default();
     assert!((0..1000).all(|_| refusals.admit(MAX_REQUESTS)));
     assert!(!refusals.admit(MAX_REQUESTS));

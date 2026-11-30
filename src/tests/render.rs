@@ -13,9 +13,16 @@ const CHILD: &str = "SCUTTLE_TEST_RENDER_DIR";
 
 /// Runs the test called `name` again, alone, with `dir` and `settings` in its
 /// environment.
-fn rerun(name: &str, dir: &Path, settings: &[(&str, &OsStr)]) -> Output {
+pub(super) fn rerun(name: &str, dir: &Path, settings: &[(&str, &OsStr)]) -> Output {
     let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", &format!("tests::render::{name}")])
+        .args([
+            "--exact",
+            &if name.contains("::") {
+                format!("tests::{name}")
+            } else {
+                format!("tests::render::{name}")
+            },
+        ])
         .env(CHILD, dir)
         .envs(settings.iter().copied())
         .output()
@@ -24,7 +31,7 @@ fn rerun(name: &str, dir: &Path, settings: &[(&str, &OsStr)]) -> Output {
     output
 }
 
-fn assert_passed(output: &Output) {
+pub(super) fn assert_passed(output: &Output) {
     assert!(
         output.status.success(),
         "{}",
@@ -32,7 +39,7 @@ fn assert_passed(output: &Output) {
     );
 }
 
-fn child_directory() -> Option<PathBuf> {
+pub(super) fn child_directory() -> Option<PathBuf> {
     std::env::var_os(CHILD).map(PathBuf::from)
 }
 
@@ -173,7 +180,8 @@ async fn an_oversized_render_keeps_its_proxy_port_until_the_browser_is_gone() {
         let browser = [("SCUTTLE_MCP_BROWSER", OsStr::new("unused"))];
         return assert_passed(&rerun(name, dir.path(), &browser));
     };
-    let flood = format!("/usr/bin/head -c {} /dev/zero", MAX_BYTES + 1);
+    // Past the most that a result frame can hold.
+    let flood = format!("/usr/bin/head -c {} /dev/zero", MAX_BYTES + (4 << 20));
     let supervisor = lingering_supervisor(&dir, &flood);
     let tools = rendering_with(&supervisor);
     assert_eq!(
@@ -191,7 +199,7 @@ async fn a_browser_setting_that_is_not_unicode_is_refused() {
         let tools = web("http://127.0.0.1:1");
         let result = tools.render_javascript(PAGE, proxy::Reach::Loopback).await;
         assert_eq!(
-            result.map(|page| String::from_utf8_lossy(&page).into_owned()),
+            result,
             Err("SCUTTLE_MCP_BROWSER is not valid Unicode".into())
         );
         return;
@@ -218,8 +226,8 @@ async fn a_browser_setting_that_is_not_unicode_is_refused() {
     ));
 }
 
-/// The footnote targets of a rendered page for which the browser printed `html`. The
-/// stand-in browser prints the file beside it.
+/// The footnote targets of a rendered page whose document is `html`. The stand-in
+/// browser renders the file beside it.
 async fn rendered_targets(tools: &WebTools, dir: &Path, html: &str) -> Vec<String> {
     std::fs::write(dir.join("browser.page"), html).unwrap();
     let text = render(tools, "https://requested.test/dir/page?x=1".into()).await;
@@ -230,72 +238,52 @@ async fn rendered_targets(tools: &WebTools, dir: &Path, html: &str) -> Vec<Strin
 }
 
 #[tokio::test]
-async fn a_rendered_page_resolves_links_only_against_an_absolute_base() {
+async fn a_rendered_page_resolves_links_against_its_final_url() {
     let Some(dir) = child_directory() else {
         let dir = tempfile::tempdir().unwrap();
-        let name = "a_rendered_page_resolves_links_only_against_an_absolute_base";
-        let browser = fake_browser(dir.path(), "exec /bin/cat \"$0.page\"");
+        let name = "a_rendered_page_resolves_links_against_its_final_url";
+        let browser = page_browser(dir.path(), "exec /bin/cat \"$0.page\"");
         let browser = [("SCUTTLE_MCP_BROWSER", OsStr::new(&browser))];
         return assert_passed(&rerun(name, dir.path(), &browser));
     };
     let tools = web("http://127.0.0.1:1");
-    const LINKS: [&str; 7] = [
-        "next",
-        "/login",
-        "../up",
-        "?q=2",
-        "#part",
-        "//other.test/x",
-        "http:sibling",
-    ];
-    let anchors: String = LINKS
+    std::fs::write(dir.join("browser.final"), "https://final.test/b/page?x=1").unwrap();
+    let anchors: String = ["next", "/login", "../up", "//other.test/x"]
         .iter()
         .map(|link| format!("<p><a href=\"{link}\">l</a></p>"))
         .collect();
-    let overlong = format!(
-        "<base href=\"https://base.test/{}/\">",
-        "b".repeat(MAX_LINK_BYTES)
-    );
-    // No base, or none that says where it is without knowing the page's URL.
-    for head in [
-        "",
-        "<base target=\"_blank\">",
-        "<base href=\"\">",
-        "<base href=\"/other/\">",
-        "<base href=\"sub/\">",
-        "<base href=\"//base.test/\">",
-        "<base href=\"https:sub/\">",
-        "<base href=\"http:/sub/\">",
-        "<base href=\"http://[broken\">",
-        "<base href=\"data:text/html,x\">",
-        "<base href=\"javascript:void(0)\">",
-        "<base href=\"mailto:a@b.test\">",
-        // Only the first base counts, as in a browser.
-        "<base href=\"/other/\"><base href=\"https://second.test/\">",
-        "<noscript><base href=\"https://n.test/\"></noscript>",
-        overlong.as_str(),
+    for (head, expected) in [
+        (
+            "",
+            [
+                "https://final.test/b/next",
+                "https://final.test/login",
+                "https://final.test/up",
+                "https://other.test/x",
+            ],
+        ),
+        // A relative base is itself resolved against the final URL.
+        (
+            "<base href=\"/root/sub/\">",
+            [
+                "https://final.test/root/sub/next",
+                "https://final.test/login",
+                "https://final.test/root/up",
+                "https://other.test/x",
+            ],
+        ),
+        (
+            "<base href=\"https://base.test/root/\">",
+            [
+                "https://base.test/root/next",
+                "https://base.test/login",
+                "https://base.test/up",
+                "https://other.test/x",
+            ],
+        ),
     ] {
         let html = format!("<html><head>{head}</head><body>{anchors}</body></html>");
         let found = rendered_targets(&tools, &dir, &html).await;
-        assert_eq!(found, LINKS, "{head}");
-    }
-    for head in [
-        "<base href=\"https://base.test/root/\">",
-        "<base href=\"  HTTPS://Base.TEST/root/ \">",
-        "<noscript><base href=\"https://n.test/\"></noscript><base href=\"https://base.test/root/\">",
-    ] {
-        let html = format!("<html><head>{head}</head><body>{anchors}</body></html>");
-        let found = rendered_targets(&tools, &dir, &html).await;
-        let expected = [
-            "https://base.test/root/next",
-            "https://base.test/login",
-            "https://base.test/up",
-            "https://base.test/root/?q=2",
-            "https://base.test/root/#part",
-            "https://other.test/x",
-            // Its scheme is not the base's, so it is not relative to it.
-            "http://sibling/",
-        ];
         assert_eq!(found, expected, "{head}");
     }
 }
@@ -305,8 +293,8 @@ async fn a_rendered_page_is_read_in_windows() {
     let Some(dir) = child_directory() else {
         let dir = tempfile::tempdir().unwrap();
         let name = "a_rendered_page_is_read_in_windows";
-        // Prints the file beside it, and counts how often it ran.
-        let browser = fake_browser(
+        // Renders the file beside it, and counts how often it ran.
+        let browser = page_browser(
             dir.path(),
             "echo run >> \"$0.runs\"\nexec /bin/cat \"$0.page\"",
         );
@@ -324,7 +312,8 @@ async fn a_rendered_page_is_read_in_windows() {
     };
     let whole = tools.fetch(window(0, MAX_LENGTH)).await.unwrap();
     let whole = page_text(&whole);
-    assert_eq!(whole, crate::html::to_text(html.as_bytes(), None).unwrap());
+    let url = "https://requested.test/";
+    assert_eq!(whole, crate::html::to_text(html.as_bytes(), url).unwrap());
     let (mut joined, mut start, mut calls) = (String::new(), 0, 1);
     loop {
         let blocks = tools.fetch(window(start, 8)).await.unwrap();

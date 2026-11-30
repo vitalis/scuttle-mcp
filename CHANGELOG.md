@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **Breaking: with `render_js`, a requested page that is refused or cannot be loaded is now a tool error**, worded as for a direct fetch. Before, the refusal could come back as page text. This also covers pages reached by a redirect or by a script or meta navigation that is followed.
+- Rendered results now give the HTTP `status` and the final `url`, and have new `settled` and `blocked_requests` fields. `blocked_requests` counts the proxy's own refusals, without naming hosts.
+- Relative links on rendered pages now resolve against the final URL, as on pages that are not rendered.
+- Navigations that happen after the first snapshot are now followed, for up to 30 seconds of page time after each load. If a limit ends the render before the page settles, the result has `settled: false` and a `note`, or the call fails. Busy pages can take longer and make more requests.
+- If the first document has not finished loading about 15 seconds into a render, rendering goes on with it if its HTML has been parsed, and can report `settled: true`; otherwise the call fails with `The browser took too long`. At most 20 dialogs are handled per render.
+- A rendered `url` over 4096 bytes is reported as only its origin or scheme, with `url_shortened: true`.
+- New errors for downloads, pages that fail to load, oversized rendered pages and pages that make too many requests. A render is limited to 1,000 requests.
+- The browser is now driven over a DevTools pipe instead of printing the page with `--dump-dom`. No network debugging port is opened. New windows and the back/forward cache are turned off.
+
 ## 0.2.0
 
 - **Breaking: `web_fetch` text results have a new shape.** Instead of one JSON object, a result is now two text blocks: a JSON description (`url`, `status`, `kind`, `start_index`, `returned_chars`, `total_chars`, `next_index`), then the text itself, unescaped. The `content` and `truncated` fields are gone: the text is the second block, and there is more of it when `next_index` is not `null`. If there is no text, there is no second block. For a PDF without extractable text, the advice to use `pdf_page` moved from `content` to a `note` field in the description. Image, `pdf_page` and `web_search` results have not changed.

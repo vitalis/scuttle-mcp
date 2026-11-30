@@ -166,7 +166,7 @@ fn a_browser_that_stops_reading_cannot_block_the_deadline() {
     let browser = fake_devtools(dir.path(), "sleep 20", "");
     let mut supervisor = std::process::Command::new(built_server())
         .arg(worker::ARG)
-        .args(["devtools", "1500", &browser])
+        .args(["browser", "1500", &browser])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .spawn()
@@ -391,13 +391,7 @@ async fn render_local(url: &str) -> (Outcome, proxy::Refusals) {
     let proxy = proxy::start(reach, open_guard()).await.unwrap();
     let refusals = proxy.refusals.clone();
     let proxy_args = proxy::browser_args(proxy.address);
-    let mut arguments = vec![
-        "--headless=new",
-        "--disable-gpu",
-        "--disable-background-networking",
-        "--no-first-run",
-        "--no-default-browser-check",
-    ];
+    let mut arguments = BROWSER_FLAGS.to_vec();
     arguments.extend(proxy_args.iter().map(String::as_str));
     let server = built_server();
     let render = worker::run_devtools(&server, &browser, &arguments, url, BROWSER_TIME, proxy);

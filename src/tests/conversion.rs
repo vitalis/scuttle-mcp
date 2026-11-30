@@ -666,7 +666,7 @@ fn resolving_links_adds_a_bounded_amount_of_text() {
         "<base href=\"{base}\"><a href=\"https://kept.test/\">k</a>{}",
         "<p><a href=\"a\">l</a></p>".repeat(2000)
     );
-    let text = crate::html::to_text(html.as_bytes(), Some("https://page.test/")).unwrap();
+    let text = crate::html::to_text(html.as_bytes(), "https://page.test/").unwrap();
     assert!(text.len() < 2_500_000, "{}", text.len());
     // Early links are resolved, and the rest stay as written.
     assert_has_line(&text, &format!("[2]: {base}a"));
@@ -675,7 +675,7 @@ fn resolving_links_adds_a_bounded_amount_of_text() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs headless Chromium"]
-async fn a_real_browser_render_keeps_lines_whole_and_resolves_links_only_with_a_base() {
+async fn a_real_browser_render_keeps_lines_whole_and_resolves_links_against_the_final_url() {
     const LINKS: &str = "<a href=\"next\">on</a> <a href=\"#part\">down</a>";
     let (port, _) = recording_site(|path| match path {
         "/start" => (302, "Location: /dir/page\r\n".into(), String::new()),
@@ -698,8 +698,8 @@ async fn a_real_browser_render_keeps_lines_whole_and_resolves_links_only_with_a_
     assert!(text.contains(SENTENCE), "{text}");
     // Resolving against the requested URL would give the wrong directory here.
     let text = rendered("/start").await;
-    assert_has_line(&text, "[1]: next");
-    assert_has_line(&text, "[2]: #part");
+    assert_has_line(&text, &format!("[1]: {origin}/dir/next"));
+    assert_has_line(&text, &format!("[2]: {origin}/dir/page#part"));
     let text = rendered("/based").await;
     assert_has_line(&text, "[1]: https://base.test/root/next");
     assert_has_line(&text, "[2]: https://base.test/root/#part");

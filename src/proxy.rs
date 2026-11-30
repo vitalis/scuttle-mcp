@@ -37,10 +37,8 @@ const MAX_REQUEST_HEADER_BYTES: usize = 64 * 1024;
 const MAX_RESPONSE_HEADER_BYTES: usize = 512 * 1024;
 const MAX_HEADERS: usize = 1000;
 const MAX_ADDRESSES: usize = 8;
-/// The requests one render is to be allowed, as a page that reloads itself makes them
-/// as fast as they are answered. Not applied yet: `--dump-dom` would return the
-/// refusal of a capped page as a page that rendered.
-#[cfg_attr(not(test), expect(dead_code, reason = "needs the render's verdict"))]
+/// The requests one render is allowed, as a page that reloads itself makes them as
+/// fast as they are answered.
 const MAX_REQUESTS: usize = 1000;
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 /// The delay before also trying the next address (RFC 8305 suggests 250 ms).
@@ -242,13 +240,11 @@ impl Refusals {
     }
 
     /// How many requests the proxy's own rules refused.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the rendered result"))]
     pub fn blocked_requests(&self) -> usize {
         lock(&self.0).blocked
     }
 
     /// Why a tunnel to the host and port of `url` was last refused, if that is known.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the rendered result"))]
     pub fn tunnel(&self, url: &Url) -> Option<Refused> {
         lock(&self.0).tunnels.get(&authority(url)?).copied()
     }
@@ -261,7 +257,6 @@ fn authority(url: &Url) -> Option<(String, u16)> {
 /// A running proxy. Dropping it stops the listener and all connections.
 pub struct Proxy {
     pub address: SocketAddr,
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the rendered result"))]
     pub refusals: Refusals,
     task: JoinHandle<()>,
 }
@@ -288,7 +283,7 @@ impl Default for Limits {
         Limits {
             connections: 64,
             header: Duration::from_secs(10),
-            requests: usize::MAX,
+            requests: MAX_REQUESTS,
         }
     }
 }
