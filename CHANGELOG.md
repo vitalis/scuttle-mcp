@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Breaking: `web_fetch` now returns up to 10,000 characters by default**, down from 20,000, so that results are more likely to fit a client's output limit. Set `max_length` (1 to 100,000) to change this.
 - **Breaking: with `render_js`, a requested page that is refused or cannot be loaded is now a tool error**, worded as for a direct fetch. Before, the refusal could come back as page text. This also covers pages reached by a redirect or by a script or meta navigation that is followed.
 - Rendered results now give the HTTP `status` and the final `url`, and have new `settled` and `blocked_requests` fields. `blocked_requests` counts the proxy's own refusals, without naming hosts.
 - Relative links on rendered pages now resolve against the final URL, as on pages that are not rendered.

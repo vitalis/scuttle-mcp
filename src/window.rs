@@ -1,7 +1,7 @@
 //! The part of a long text that one `web_fetch` call returns. Positions count
 //! characters (Unicode scalar values), so a window never splits a UTF-8 sequence.
 
-pub const DEFAULT_MAX_LENGTH: usize = 20_000;
+pub const DEFAULT_MAX_LENGTH: usize = 10_000;
 pub const MAX_LENGTH: usize = 100_000;
 /// The most digits of the total that a child sends.
 const MAX_TOTAL_DIGITS: usize = 20;

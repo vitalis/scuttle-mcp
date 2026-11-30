@@ -91,16 +91,16 @@ async fn a_text_result_is_a_description_and_then_the_raw_text() {
 }
 
 #[tokio::test]
-async fn the_default_window_is_20000_characters() {
+async fn the_default_window_is_10000_characters() {
     let body = "x".repeat(25_000);
     let blocks = fetched("text/plain", body.as_bytes(), json!({}))
         .await
         .unwrap();
-    assert_eq!(window_of(&blocks), "x".repeat(20_000));
+    assert_eq!(window_of(&blocks), "x".repeat(10_000));
     let metadata = described(&blocks);
-    assert_eq!(metadata["returned_chars"], 20_000);
+    assert_eq!(metadata["returned_chars"], 10_000);
     assert_eq!(metadata["total_chars"], 25_000);
-    assert_eq!(metadata["next_index"], 20_000);
+    assert_eq!(metadata["next_index"], 10_000);
     assert!(metadata.get("truncated").is_none(), "{metadata}");
 }
 

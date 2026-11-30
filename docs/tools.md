@@ -40,7 +40,7 @@ Titles are cut at 500 characters and snippets at 1200. URLs are returned in norm
 | `url` | string | yes | Page, document or image URL |
 | `render_js` | boolean | no | Default `false`. Runs the page in headless Chromium first. |
 | `start_index` | integer | no | 0 or more; default 0. Where in the text to start, counting characters from 0 |
-| `max_length` | integer | no | 1 to 100000; default 20000. The most characters of text to return |
+| `max_length` | integer | no | 1 to 100000; default 10000. The most characters of text to return |
 
 ### Text output
 
@@ -72,10 +72,10 @@ An HTTP error status such as 404 is **not** a tool error here: the body is retur
 
 ### Reading long text
 
-One call returns at most `max_length` characters, 20,000 by default. While `next_index` is not `null`, call again with the same `url` and `render_js`, and `start_index` set to `next_index`. Footnoted link targets of an HTML page are at the end of its text. You can also start near `total_chars` to read only the end.
+One call returns at most `max_length` characters, 10,000 by default. While `next_index` is not `null`, call again with the same `url` and `render_js`, and `start_index` set to `next_index`. Footnoted link targets of an HTML page are at the end of its text. You can also start near `total_chars` to read only the end.
 
 ```json
-{"name": "web_fetch", "arguments": {"url": "https://example.com/long-page", "start_index": 19873, "max_length": 20000}}
+{"name": "web_fetch", "arguments": {"url": "https://example.com/long-page", "start_index": 9873, "max_length": 10000}}
 ```
 
 - Characters are Unicode scalar values, so a window never splits a UTF-8 sequence. It can split what looks like one character but is several, such as some emoji or a letter with a combining accent. In text that is not HTML or PDF, each invalid UTF-8 sequence is replaced by U+FFFD, which counts as one character.
@@ -85,7 +85,7 @@ One call returns at most `max_length` characters, 20,000 by default. While `next
 - With `render_js`, **each window is a full browser render**, which can take up to 30 seconds and uses one of the 2 child process slots. For a long rendered page, use a large `max_length` rather than many small windows.
 - A client may limit how much of a result it shows. A large `max_length` can pass that limit.
 
-**Changed after 0.1.x:** the result used to be one JSON object with `content` and `truncated`. The text is now the second block, `content` and `truncated` are gone, and `next_index` not being `null` means there is more. The default amount of text fell from 100,000 characters to 20,000.
+**Changed after 0.1.x:** the result used to be one JSON object with `content` and `truncated`. The text is now the second block, `content` and `truncated` are gone, and `next_index` not being `null` means there is more. The default amount of text fell from 100,000 characters to 20,000, and in the release after 0.2.0 to 10,000.
 
 ### HTML as text
 
@@ -175,7 +175,7 @@ Besides the URL and block messages above:
 | Limit | Value |
 |---|---|
 | Download size | 20 MB |
-| Text returned by one `web_fetch` call | 20,000 characters by default; `max_length` up to 100,000. The rest can be read with further calls |
+| Text returned by one `web_fetch` call | 10,000 characters by default; `max_length` up to 100,000. The rest can be read with further calls |
 | Resolving relative links | 2,000,000 bytes per page |
 | HTTP request, including the body | 30 seconds |
 | Redirects (HTTP requests made by the server) | 5 |

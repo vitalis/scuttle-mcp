@@ -546,7 +546,7 @@ fn web_fetch_advertises_its_window_parameters_and_their_bounds() {
     let length = &properties["max_length"];
     assert_eq!(length["minimum"], 1, "{length}");
     assert_eq!(length["maximum"], 100_000, "{length}");
-    assert_eq!(length["default"], 20_000, "{length}");
+    assert_eq!(length["default"], 10_000, "{length}");
     assert_eq!(fetch["inputSchema"]["required"], json!(["url"]));
     // A client has to be told how to go on, and what that costs.
     let description = fetch["description"].as_str().unwrap();
