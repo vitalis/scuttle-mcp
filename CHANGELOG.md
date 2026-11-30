@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 - **Breaking: `web_fetch` text results have a new shape.** Instead of one JSON object, a result is now two text blocks: a JSON description (`url`, `status`, `kind`, `start_index`, `returned_chars`, `total_chars`, `next_index`), then the text itself, unescaped. The `content` and `truncated` fields are gone: the text is the second block, and there is more of it when `next_index` is not `null`. If there is no text, there is no second block. For a PDF without extractable text, the advice to use `pdf_page` moved from `content` to a `note` field in the description. Image, `pdf_page` and `web_search` results have not changed.
 - **Breaking: `web_fetch` now returns up to 20,000 characters by default**, down from 100,000. Set `max_length` (1 to 100,000) to change this.

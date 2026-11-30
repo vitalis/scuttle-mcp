@@ -17,14 +17,14 @@ For macOS on Apple silicon.
 1. Install the server into `~/.local/bin`:
 
    ```sh
-   curl --proto '=https' --tlsv1.2 -fsSL https://github.com/vitalis/scuttle-mcp/releases/download/v0.1.2/scuttle-mcp-installer.sh | sh
+   curl --proto '=https' --tlsv1.2 -fsSL https://github.com/vitalis/scuttle-mcp/releases/download/v0.2.0/scuttle-mcp-installer.sh | sh
    ```
 
    Or download, verify, then run (with the [GitHub CLI](https://cli.github.com)):
 
    ```sh
-   curl --proto '=https' --tlsv1.2 -fsSL -o scuttle-mcp-installer.sh https://github.com/vitalis/scuttle-mcp/releases/download/v0.1.2/scuttle-mcp-installer.sh &&
-   gh release verify-asset v0.1.2 scuttle-mcp-installer.sh -R vitalis/scuttle-mcp &&
+   curl --proto '=https' --tlsv1.2 -fsSL -o scuttle-mcp-installer.sh https://github.com/vitalis/scuttle-mcp/releases/download/v0.2.0/scuttle-mcp-installer.sh &&
+   gh release verify-asset v0.2.0 scuttle-mcp-installer.sh -R vitalis/scuttle-mcp &&
    sh scuttle-mcp-installer.sh
    ```
 
@@ -170,14 +170,14 @@ From strongest to weakest, with the file you downloaded, here the installer:
 1. **Provenance:** the file was built by this repository's release workflow at that tag.
 
    ```sh
-   gh attestation verify scuttle-mcp-installer.sh --repo vitalis/scuttle-mcp --signer-workflow vitalis/scuttle-mcp/.github/workflows/release.yml --source-ref refs/tags/v0.1.2 --deny-self-hosted-runners
+   gh attestation verify scuttle-mcp-installer.sh --repo vitalis/scuttle-mcp --signer-workflow vitalis/scuttle-mcp/.github/workflows/release.yml --source-ref refs/tags/v0.2.0 --deny-self-hosted-runners
    ```
 
 2. **Release integrity:** the release is immutable and the file matches it.
 
    ```sh
-   gh release verify v0.1.2 -R vitalis/scuttle-mcp
-   gh release verify-asset v0.1.2 scuttle-mcp-installer.sh -R vitalis/scuttle-mcp
+   gh release verify v0.2.0 -R vitalis/scuttle-mcp
+   gh release verify-asset v0.2.0 scuttle-mcp-installer.sh -R vitalis/scuttle-mcp
    ```
 
 3. **Checksum only:** this catches corruption, not tampering. [How to check an archive](docs/install.md#checksum-only).
