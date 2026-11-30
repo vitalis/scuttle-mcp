@@ -895,6 +895,29 @@ async fn webrtc_log(script: &str, keep: impl Fn(&str) -> bool) -> String {
     String::from_utf8_lossy(&std::fs::read(log).unwrap()).into_owned()
 }
 
+/// The loads for one `lookup`, one after another.
+async fn check_webrtc_lookup(lookup: &Lookup) {
+    // The control, without the resolver switch, shows the lookup succeeding.
+    for blocked in [false, true] {
+        let log = webrtc_log(lookup.script, |arg| {
+            (blocked || !arg.starts_with(RESOLVER_SWITCH))
+                && !(lookup.needs_udp && arg.contains("ip-handling-policy"))
+        })
+        .await;
+        let case = format!("{}, blocked={blocked}", lookup.name);
+        assert!(log.contains(lookup.tried), "{case}: no lookup was tried");
+        if let Some(resolved) = lookup.resolved {
+            assert_eq!(log.contains(resolved), !blocked, "{case}");
+        }
+        assert_eq!(log.contains(lookup.failed), blocked, "{case}");
+    }
+    if lookup.needs_udp {
+        // With every production flag the UDP policy leaves nothing to look up.
+        let log = webrtc_log(lookup.script, |_| true).await;
+        assert!(!log.contains(lookup.tried), "{}: tried", lookup.name);
+    }
+}
+
 /// Chromium looks up some names itself even behind a proxy: WebRTC does for a host
 /// named by a page. Its net log does not record these lookups, so this reads WebRTC's
 /// own log. `localhost` is a name that resolves without any DNS server, so this shows
@@ -902,27 +925,19 @@ async fn webrtc_log(script: &str, keep: impl Fn(&str) -> bool) -> String {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs headless Chromium"]
 async fn the_browser_cannot_resolve_a_name_for_webrtc() {
-    for lookup in LOOKUPS {
-        // The control, without the resolver switch, shows the lookup succeeding.
-        for blocked in [false, true] {
-            let log = webrtc_log(lookup.script, |arg| {
-                (blocked || !arg.starts_with(RESOLVER_SWITCH))
-                    && !(lookup.needs_udp && arg.contains("ip-handling-policy"))
-            })
-            .await;
-            let case = format!("{}, blocked={blocked}", lookup.name);
-            assert!(log.contains(lookup.tried), "{case}: no lookup was tried");
-            if let Some(resolved) = lookup.resolved {
-                assert_eq!(log.contains(resolved), !blocked, "{case}");
-            }
-            assert_eq!(log.contains(lookup.failed), blocked, "{case}");
-        }
-        if lookup.needs_udp {
-            // With every production flag the UDP policy leaves nothing to look up.
-            let log = webrtc_log(lookup.script, |_| true).await;
-            assert!(!log.contains(lookup.tried), "{}: tried", lookup.name);
-        }
-    }
+    // Each load mostly waits, so three lookups share the time. No more than that, to
+    // keep three browsers at the most.
+    let [udp, tcp, turn_tcp, turn_tls, stun, turn_udp] = &LOOKUPS;
+    tokio::join!(
+        check_webrtc_lookup(udp),
+        check_webrtc_lookup(tcp),
+        check_webrtc_lookup(turn_tcp),
+    );
+    tokio::join!(
+        check_webrtc_lookup(turn_tls),
+        check_webrtc_lookup(stun),
+        check_webrtc_lookup(turn_udp),
+    );
 }
 
 /// A page naming made-up hosts. Chromium starts a request for each of

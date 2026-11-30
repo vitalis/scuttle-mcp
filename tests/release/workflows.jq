@@ -107,6 +107,24 @@ def gated($jobs; $id):
   } as $release_runners
 | {test: "${{ matrix.os }}", hooks: "ubuntu-24.04", "release-tooling": "macos-26"}
   as $test_runners
+# Each platform runs each suite. `release` builds the server as it ships and tests that.
+| [["ubuntu-24.04", "debug"], ["ubuntu-24.04", "release"],
+   ["macos-26", "debug"], ["macos-26", "release"]] as $test_suites
+# The checks of the test job, each with the only condition it may run under.
+| "matrix.suite == 'debug'" as $debug
+| "matrix.suite == 'release'" as $shipped
+| [
+    ["cargo fmt --check", $debug],
+    ["cargo clippy --all-targets --locked -- -D warnings", $debug],
+    ["cargo deny --locked check", "runner.os == 'Linux' && " + $debug],
+    ["cargo build --release --locked", $shipped],
+    ["cargo nextest run --locked", $debug],
+    ["cargo nextest run --locked --run-ignored only", $debug],
+    ["cargo nextest run --release --locked --test guarded_server --test limits --run-ignored all",
+     $shipped]
+  ] as $test_checks
+# Steps both suites need unconditionally. Without them the tests could find another browser.
+| ["Install headless Chromium", "Check that headless Chromium starts"] as $browser_steps
 | . as $in | .release as $release | .test as $test
 | [
     # These jobs are exactly as pinned-jobs.yml has them: no step is added, moved or
@@ -131,9 +149,23 @@ def gated($jobs; $id):
         or $release.jobs["installer-e2e"].strategy.matrix
           != {os: ["macos-26", "ubuntu-24.04"]}
         or ($test.jobs | map_values(.["runs-on"])) != $test_runners
-        or [$test.jobs.test.strategy.matrix.include[].os] != ["ubuntu-24.04", "macos-26"]
+        or [$test.jobs.test.strategy.matrix.include[] | [.os, .suite]] != $test_suites
         or ($test.jobs.test.strategy.matrix | keys) != ["include"]
      then "runners" else empty end),
+
+    # A mistyped condition skips a check without failing anything. So can a job it would
+    # wait for, and another shell, environment or directory can make it do nothing.
+    (if ($test.jobs.test | has("if") or has("continue-on-error") or has("needs") or has("env")
+          or has("working-directory"))
+        or any($test_checks[]; . as [$run, $when]
+          | [$test.jobs.test.steps[] | select(.run == $run)
+             | select(.if == $when and (has("continue-on-error") or has("shell") or has("env")
+                 or has("working-directory") | not))] | length != 1)
+        or any($browser_steps[]; . as $name
+          | [$test.jobs.test.steps[] | select(.name == $name)
+             | select(has("if") or has("continue-on-error") or has("shell")
+                 or has("working-directory") | not)] | length != 1)
+     then "test-suites" else empty end),
 
     (if any(jobs($release), jobs($test); has("secrets"))
      then "no-secrets-passed" else empty end),

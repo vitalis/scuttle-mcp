@@ -35,8 +35,11 @@ env:
 # cached: Playwright advises against it, as restoring takes about as long as downloading.
 
 jobs:
+  # Two suites on each platform, side by side to finish sooner: `debug` checks the code and
+  # runs every test, and `release` builds the server as it ships and tests that. The
+  # conditions are checked by `tests/release/workflows.jq`.
   test:
-    name: test (${{ matrix.os }})
+    name: test (${{ matrix.os }}, ${{ matrix.suite }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -45,8 +48,16 @@ jobs:
       matrix:
         include:
           - os: ubuntu-24.04 # x64
+            suite: debug
+            shell-dir: chrome-headless-shell-linux64
+          - os: ubuntu-24.04
+            suite: release
             shell-dir: chrome-headless-shell-linux64
           - os: macos-26 # arm64
+            suite: debug
+            shell-dir: chrome-headless-shell-mac-arm64
+          - os: macos-26
+            suite: release
             shell-dir: chrome-headless-shell-mac-arm64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -66,16 +77,20 @@ jobs:
         if: ${{ !inputs.release }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # The suites build different things, so each keeps a cache of its own.
+          key: ${{ matrix.suite }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Cheap checks come before the browser download and the longer builds.
       - run: cargo fmt --check
+        if: matrix.suite == 'debug'
       - run: cargo clippy --all-targets --locked -- -D warnings
+        if: matrix.suite == 'debug'
 
       # The same on every platform, so once is enough. A newly published advisory can
       # fail this without any change here.
       - name: Check dependencies
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.suite == 'debug'
         run: cargo deny --locked check
 
       # `mise.toml` sets the Playwright version, which fixes the browser revision below.
@@ -119,15 +134,19 @@ jobs:
       # The server as it ships, without dev-dependencies. Their features reach every other
       # compile here, so only this step fails if the server needs one of them.
       - run: cargo build --release --locked
+        if: matrix.suite == 'release'
 
       # Unfiltered, so that Cargo also builds the server that the unit tests start.
       - run: cargo nextest run --locked
+        if: matrix.suite == 'debug'
 
       - name: Browser tests
+        if: matrix.suite == 'debug'
         run: cargo nextest run --locked --run-ignored only
 
       # `--release` makes Cargo point these tests at target/release/scuttle-mcp.
       - name: Real-server tests against the release build
+        if: matrix.suite == 'release'
         run: cargo nextest run --release --locked --test guarded_server --test limits --run-ignored all
 
   hooks:

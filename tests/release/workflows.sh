@@ -160,6 +160,34 @@ mutated publish-never-cancelled '.release.concurrency["cancel-in-progress"] = tr
 mutated pinned-jobs 'del(.pinned.jobs.draft)'
 mutated pinned-jobs '.pinned.jobs.approve.steps |= reverse'
 mutated tooling-tests-in-ci 'del(.test.jobs["release-tooling"])'
+# Every check of the test job runs, on each platform, in its own suite.
+mutated runners 'del(.test.jobs.test.strategy.matrix.include[1])'
+mutated runners '.test.jobs.test.strategy.matrix.include[3].suite = "debug"'
+for run in 'cargo fmt' 'cargo clippy' 'cargo deny' 'cargo build' 'run --locked --run-ignored' 'run --release'; do
+  mutated test-suites "del(.test.jobs.test.steps[] | select((.run // \"\") | contains(\"$run\")))"
+  mutated test-suites "(.test.jobs.test.steps[] | select((.run // \"\") | contains(\"$run\"))).if = \"false\""
+  mutated test-suites "(.test.jobs.test.steps[] | select((.run // \"\") | contains(\"$run\")))[\"continue-on-error\"] = true"
+done
+mutated test-suites '(.test.jobs.test.steps[] | select(.run == "cargo nextest run --locked")).if = "matrix.suite == '"'"'nightly'"'"'"'
+mutated test-suites '.test.jobs.test.if = "false"'
+mutated test-suites '.test.jobs.test["continue-on-error"] = true'
+mutated test-suites 'del(.test.jobs.test.steps[] | select(.run == "cargo nextest run --locked"))'
+# Nothing else turns a check into something that does nothing, or skips the job.
+mutated test-suites '.test.jobs.test.needs = ["hooks"]'
+mutated test-suites '.test.jobs.test.env = {PATH: "/nowhere"}'
+mutated test-suites '.test.jobs.test["working-directory"] = "docs"'
+for key in 'shell: "true {0}"' 'env: {CARGO: "true"}' '"working-directory": "docs"'; do
+  mutated test-suites "(.test.jobs.test.steps[] | select(.run == \"cargo nextest run --locked\")) += {$key}"
+done
+# Both suites need the pinned browser, or their tests could find another one.
+for name in 'Install headless Chromium' 'Check that headless Chromium starts'; do
+  browser="(.test.jobs.test.steps[] | select(.name == \"$name\"))"
+  mutated test-suites "del($browser)"
+  mutated test-suites "$browser.if = \"matrix.suite == 'debug'\""
+  mutated test-suites "${browser}[\"continue-on-error\"] = true"
+  mutated test-suites "$browser.shell = \"true {0}\""
+  mutated test-suites "${browser}[\"working-directory\"] = \"docs\""
+done
 
 # edit JOB MATCH OP TEXT: the YAML on stdin with TEXT put after, before or in place of
 # the first line holding MATCH, within that job, or anywhere if JOB is empty. With OP
