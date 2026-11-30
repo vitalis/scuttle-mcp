@@ -5,14 +5,14 @@ The release has a build for macOS on Apple silicon (`aarch64-apple-darwin`). On 
 ## Installer
 
 ```sh
-curl --proto '=https' --tlsv1.2 -fsSL https://github.com/vitalis/scuttle-mcp/releases/download/v0.2.0/scuttle-mcp-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -fsSL https://github.com/vitalis/scuttle-mcp/releases/download/v0.3.0/scuttle-mcp-installer.sh | sh
 ```
 
 Or download, verify, then run. The check needs a recent [GitHub CLI](https://cli.github.com):
 
 ```sh
-curl --proto '=https' --tlsv1.2 -fsSL -o scuttle-mcp-installer.sh https://github.com/vitalis/scuttle-mcp/releases/download/v0.2.0/scuttle-mcp-installer.sh &&
-gh release verify-asset v0.2.0 scuttle-mcp-installer.sh -R vitalis/scuttle-mcp &&
+curl --proto '=https' --tlsv1.2 -fsSL -o scuttle-mcp-installer.sh https://github.com/vitalis/scuttle-mcp/releases/download/v0.3.0/scuttle-mcp-installer.sh &&
+gh release verify-asset v0.3.0 scuttle-mcp-installer.sh -R vitalis/scuttle-mcp &&
 sh scuttle-mcp-installer.sh
 ```
 
@@ -40,7 +40,7 @@ claude mcp list
 Use `--dir DIR`, or set `SCUTTLE_MCP_INSTALL_DIR`. `--dir` wins. Through a pipe, pass options after `sh -s --`:
 
 ```sh
-curl --proto '=https' --tlsv1.2 -fsSL https://github.com/vitalis/scuttle-mcp/releases/download/v0.2.0/scuttle-mcp-installer.sh | sh -s -- --dir "$HOME/bin"
+curl --proto '=https' --tlsv1.2 -fsSL https://github.com/vitalis/scuttle-mcp/releases/download/v0.3.0/scuttle-mcp-installer.sh | sh -s -- --dir "$HOME/bin"
 ```
 
 With a downloaded copy: `sh scuttle-mcp-installer.sh --dir "$HOME/bin"`. Use the same directory in the `claude mcp add` command. `--help` lists the options.
@@ -64,14 +64,14 @@ Add `--dir DIR` if you installed elsewhere. It removes `scuttle-mcp` only if tha
 
 The one-line command runs the installer without checking it. The installer checks the archive against a hash written into it, but both come from the same release: whoever can publish a release controls both. Immutable releases stop changes only after publication. To check a file against something outside it, download it, verify it, then use it. Nothing here shows that the source code or its dependencies are safe.
 
-The [release](https://github.com/vitalis/scuttle-mcp/releases/tag/v0.2.0) holds the archive, the installer and `SHA256SUMS`. The commands below use the archive. They work the same way with the installer.
+The [release](https://github.com/vitalis/scuttle-mcp/releases/tag/v0.3.0) holds the archive, the installer and `SHA256SUMS`. The commands below use the archive. They work the same way with the installer.
 
 ### Provenance
 
 The strongest check: the file was built by this repository's release workflow at the tag.
 
 ```sh
-gh attestation verify scuttle-mcp-v0.2.0-aarch64-apple-darwin.tar.gz --repo vitalis/scuttle-mcp --signer-workflow vitalis/scuttle-mcp/.github/workflows/release.yml --source-ref refs/tags/v0.2.0 --deny-self-hosted-runners
+gh attestation verify scuttle-mcp-v0.3.0-aarch64-apple-darwin.tar.gz --repo vitalis/scuttle-mcp --signer-workflow vitalis/scuttle-mcp/.github/workflows/release.yml --source-ref refs/tags/v0.3.0 --deny-self-hosted-runners
 ```
 
 `SHA256SUMS` itself has no provenance attestation. Verify the archive or the installer.
@@ -81,8 +81,8 @@ gh attestation verify scuttle-mcp-v0.2.0-aarch64-apple-darwin.tar.gz --repo vita
 The release is immutable, and your file matches it:
 
 ```sh
-gh release verify v0.2.0 -R vitalis/scuttle-mcp
-gh release verify-asset v0.2.0 scuttle-mcp-v0.2.0-aarch64-apple-darwin.tar.gz -R vitalis/scuttle-mcp
+gh release verify v0.3.0 -R vitalis/scuttle-mcp
+gh release verify-asset v0.3.0 scuttle-mcp-v0.3.0-aarch64-apple-darwin.tar.gz -R vitalis/scuttle-mcp
 ```
 
 ### Checksum only
@@ -90,7 +90,7 @@ gh release verify-asset v0.2.0 scuttle-mcp-v0.2.0-aarch64-apple-darwin.tar.gz -R
 This catches a damaged download. It does not catch tampering, as `SHA256SUMS` comes from the same place as the file. With both files in the current directory:
 
 ```sh
-grep ' scuttle-mcp-v0.2.0-aarch64-apple-darwin.tar.gz$' SHA256SUMS | shasum -a 256 -c -
+grep ' scuttle-mcp-v0.3.0-aarch64-apple-darwin.tar.gz$' SHA256SUMS | shasum -a 256 -c -
 ```
 
 ## Building from source

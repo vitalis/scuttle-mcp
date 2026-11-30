@@ -85,7 +85,7 @@ One call returns at most `max_length` characters, 10,000 by default. While `next
 - With `render_js`, **each window is a full browser render**, which can take up to 30 seconds and uses one of the 2 child process slots. For a long rendered page, use a large `max_length` rather than many small windows.
 - A client may limit how much of a result it shows. A large `max_length` can pass that limit.
 
-**Changed after 0.1.x:** the result used to be one JSON object with `content` and `truncated`. The text is now the second block, `content` and `truncated` are gone, and `next_index` not being `null` means there is more. The default amount of text fell from 100,000 characters to 20,000, and in the release after 0.2.0 to 10,000.
+**Changed after 0.1.x:** the result used to be one JSON object with `content` and `truncated`. The text is now the second block, `content` and `truncated` are gone, and `next_index` not being `null` means there is more. The default amount of text fell from 100,000 characters to 20,000, and in 0.3.0 to 10,000.
 
 ### HTML as text
 
